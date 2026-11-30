@@ -154,6 +154,17 @@ pub struct RuntimeCredential {
     pub secret: String,
 }
 
+/// Register a credential's values with the abk log redactor (nghr 50681510).
+///
+/// Called at boot ([`Enrollment::spawn`]) and at every fresh mint
+/// ([`Enrollment::save_credential`]): from this point the abk transcript/log
+/// write path masks these exact values — the three leak surfaces (the [thq]
+/// boot logs, the session transcript, the register/config echo) all close.
+pub fn register_credential_secrets(cred: &RuntimeCredential) {
+    abk::observability::register_secret(&cred.runtime_key);
+    abk::observability::register_secret(&cred.secret);
+}
+
 /// Default credential location: `~/.trustee/thq/runtime.json`. Process-
 /// level namespace, deliberately NOT under `users/`.
 pub fn default_credential_path() -> PathBuf {
@@ -396,7 +407,11 @@ impl Enrollment {
 
     fn save_credential(&self, cred: &RuntimeCredential) -> std::io::Result<()> {
         let bytes = serde_json::to_vec_pretty(cred).expect("credential serializes");
-        write_private(&self.0.cred_path, &bytes)
+        write_private(&self.0.cred_path, &bytes)?;
+        // 50681510: every fresh mint registers with the log redactor — the
+        // transcript/log write path masks these values from this point on.
+        register_credential_secrets(cred);
+        Ok(())
     }
 
     /// Spawn the enrollment loop. Call AFTER the HTTP listener is up: the
@@ -407,11 +422,18 @@ impl Enrollment {
         tokio::spawn(async move {
             let cfg = enrollment.0.config.clone();
             let key = enrollment.key();
+            // 50681510: register the process credentials with the abk log
+            // redactor at boot — no transcript/log write can capture them
+            // verbatim (the /tmp/trustee leak class, three emitter surfaces).
+            abk::observability::register_secret(&key);
+            if let Some(c) = enrollment.load_credential() {
+                register_credential_secrets(&c);
+            }
             tracing::info!(
                 "THQ enrollment lane: runtime \"{}\" (key {}…) -> {} instance {} — \
                  credential at {}",
                 cfg.runtime_name,
-                &key[..16],
+                &key[..8],
                 cfg.thq_url,
                 cfg.instance_id,
                 enrollment.0.cred_path.display()
@@ -752,9 +774,18 @@ async fn register_once(client: &reqwest::Client, cfg: &ThqConfig) {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             if status.is_success() {
-                tracing::info!(target: "thq", "THQ register accepted ({status}): {text}");
+                // 50681510: the body is server-echoed material — never log it
+                // verbatim; redact registered credentials + truncate.
+                tracing::info!(
+                    target: "thq",
+                    "THQ register accepted ({status}): {}",
+                    abk::observability::redact_secrets(&truncate(&text, 300))
+                );
             } else {
-                tracing::warn!("THQ register rejected ({status}): {}", truncate(&text, 300));
+                tracing::warn!(
+                    "THQ register rejected ({status}): {}",
+                    abk::observability::redact_secrets(&truncate(&text, 300))
+                );
             }
         }
         Err(e) => tracing::warn!("THQ register unreachable (will retry): {e}"),
@@ -762,7 +793,9 @@ async fn register_once(client: &reqwest::Client, cfg: &ThqConfig) {
 }
 
 enum PullOutcome {
-    /// 200 with the profiles payload (logged verbatim by the loop).
+    /// 200 with the profiles payload (logged REDACTED by the loop — the
+    /// v0.19 redact_payload dump; the secrets blob rides verbatim for the
+    /// materializer only, never to a log).
     Ok(serde_json::Value),
     /// 403 — credential bad (rotated/revoked): self-heal by re-register.
     Forbidden,
@@ -1145,6 +1178,36 @@ agent_name = "nox"
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(runtime_key("").len(), 64, "hex sha256");
+    }
+
+    /// 50681510 pin: a credential that passes through save_credential (or
+    /// the boot registration) is masked by the abk log redactor from that
+    /// point on — the transcript/log write path can no longer capture it
+    /// verbatim.
+    #[test]
+    fn saved_credential_registers_with_the_log_redactor() {
+        let dir = tmp("cred-redact");
+        let path = dir.join("thq").join("runtime.json");
+        let enr = Enrollment::with_cred_path(cfg(), path.clone());
+        let key = format!("k{}", "x".repeat(70)); // unique, >=8 chars
+        let secret = format!("s{}", "y".repeat(70)); // unique, >=8 chars
+        let cred = RuntimeCredential { runtime_key: key.clone(), secret: secret.clone() };
+        enr.save_credential(&cred).expect("saves");
+
+        // the exact values are now masked everywhere the redactor runs
+        let echoed = format!("debug: runtime_key={key} secret={secret}");
+        let masked = abk::observability::redact_secrets(&echoed);
+        assert!(!masked.contains(&key), "runtime_key must be masked");
+        assert!(!masked.contains(&secret), "secret must be masked");
+        assert_eq!(masked.matches("<redacted>").count(), 2);
+
+        // and the persisted file is owner-private (the write_private law)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "credential file stays 0600");
+        }
     }
 
     /// THQ sends `scheme://host/?instance=<leaf>` in the callback — the
