@@ -35,71 +35,42 @@ use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use std::sync::Arc;
 
 use crate::routes;
 use crate::state::{ServerState, ThqDispatchEntry};
 
-/// Parse the REAL `exp` claim (epoch seconds) from a JWT's payload —
-/// base64url-decode the middle segment, read `exp`. The `expires_in`
-/// estimate is trusted only when the payload carries no parsable `exp`
-/// (the estimate class: 199c4801; pep 849e7528 lineage).
-fn jwt_real_exp(token: &str) -> Option<u64> {
-    use base64::Engine as _;
-    let payload = token.split('.').nth(1)?;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .ok()
-        .or_else(|| {
-            base64::engine::general_purpose::URL_SAFE
-                .decode(payload)
-                .ok()
-        })?;
-    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    v.get("exp")?.as_u64()
+/// Form C (CPO ruling 7cbbe19d/ADD447): the dispatch token lifecycle —
+/// freshness horizon, real-`exp` parsing, per-process jitter, and the
+/// `(token, Instant)` DashMap — is OWNED by the per-account
+/// [`pep::AccountTokenProvider`] (real-JWT-`exp` serve floor that can never
+/// present a dying Bearer, `refresh_token` renewals, single-flight mints).
+/// The hand-rolled duplicates (`jwt_real_exp`, `refresh_jitter`,
+/// `within_refresh_horizon`, `mint_dispatch_token`) are gone.
+
+/// The dispatch audience: the exchange targets trustee's own client —
+/// actor == audience == `config.client_id` (the verified RFC 8693 shape;
+/// enrichment in `validate_token` resolves `role=agent`).
+fn dispatch_audience(auth: &crate::auth::AuthState) -> String {
+    auth.config.client_id.clone()
 }
 
-/// Fixed per-process refresh jitter in [0,15]s — drawn ONCE per process
-/// (no rand dep), applied consistently to every freshness check: fleet
-/// mint phases desynchronize while each process's horizon is stable (the
-/// pep 0.5.15 fleet-jitter pattern).
-fn refresh_jitter() -> std::time::Duration {
-    static JITTER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let secs = *JITTER.get_or_init(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0)
-            % 16
-    });
-    std::time::Duration::from_secs(secs)
-}
-
-/// Proactive-refresh horizon: a cached dispatch Bearer is presented only
-/// while it has MORE than this much life left; inside the horizon the next
-/// dispatch re-exchanges BEFORE the expiry edge (elimination spec
-/// fb82b866 response c35042bb leg L1 shape: T-120s ±15s jitter on the
-/// real exp, never the estimate).
-const DISPATCH_REFRESH_HORIZON: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// Freshness gate: present the cached Bearer only while more than the
-/// proactive horizon (T-120s − per-process jitter) of life remains.
-fn within_refresh_horizon(
-    expires_at: std::time::Instant,
-    now: std::time::Instant,
-    jitter: std::time::Duration,
-) -> bool {
-    now + DISPATCH_REFRESH_HORIZON + jitter < expires_at
-}
-
-/// Exchange the agent's service token for a short-lived `role=agent`
-/// Bearer and cache it keyed on the REAL exp (payload-parsed; the
-/// `expires_in` estimate is only the unparsable-payload fallback, floored
-/// at 30s so a degenerate mint never caches a dead token).
-async fn mint_dispatch_token(
+/// Get-or-create the agent-user's dispatch provider: ONE
+/// [`pep::AccountTokenProvider`] per service ACCOUNT (the agent-user),
+/// built on the shared auth [`pep::oidc_client::OidcClient`] — one
+/// exchanger per process for the login+dispatch surface, one cache+renewal
+/// state machine per account.
+///
+/// `entry.issuer_url` MUST be the agent's OWN overlay issuer: Kanidm binds
+/// token exchange to the client origin — the `[oidc]` auth issuer host
+/// serves logins but rejects exchange with `invalid_request`, while the
+/// agent's own service issuer (see `ServerState::service_issuer`) accepts
+/// it (verified live 2026-08-30: same token, 200 vs 400).
+async fn dispatch_provider(
     state: &ServerState,
     auth: &crate::auth::AuthState,
     entry: &ThqDispatchEntry,
-) -> Result<String, (StatusCode, String)> {
+) -> Result<Arc<pep::AccountTokenProvider>, (StatusCode, String)> {
     let Some(ref service_token) = entry.service_token else {
         return Err((
             StatusCode::BAD_GATEWAY,
@@ -107,32 +78,39 @@ async fn mint_dispatch_token(
                 .to_string(),
         ));
     };
-    // Kanidm accepts a token exchange only on the origin the token was
-    // minted for: use the issuer captured from the agent's OWN overlay
-    // credential (16F — verified: same token, 200 on its vhost, 400 on the
-    // auth issuer's vhost). Falls back to the auth issuer only if the
-    // overlay declares none.
+    let audience = dispatch_audience(auth);
+    if let Some(p) = state.agent_dispatch_providers.get(&entry.user_key) {
+        return Ok(p.clone());
+    }
     let issuer = entry
         .issuer_url
         .clone()
         .unwrap_or_else(|| auth.config.issuer_url.clone());
-    let (token, expires_in) = auth
-        .exchange_agent_token(&issuer, service_token)
-        .await
-        .map_err(|s| (s, "agent token exchange failed".to_string()))?;
-    let now_epoch = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let life = jwt_real_exp(&token)
-        .map(|exp| exp.saturating_sub(now_epoch))
-        .unwrap_or(expires_in);
-    let ttl = std::time::Duration::from_secs(life).max(std::time::Duration::from_secs(30));
-    state.agent_dispatch_tokens.insert(
-        entry.user_key.clone(),
-        (token.clone(), std::time::Instant::now() + ttl),
-    );
-    Ok(token)
+    let provider = Arc::new(pep::AccountTokenProvider::with_client(
+        auth.oidc_client.clone(),
+        pep::AccountConfig {
+            service_token: service_token.clone(),
+            issuer_url: issuer,
+            client_id: auth.config.client_id.clone(),
+            client_secret: None, // public client — no secret (Kanidm rejects one)
+            scope: Some("openid groups".to_string()),
+        },
+    ));
+    // Win-or-keep: a racing creator's provider stands (one provider — one
+    // cache, one refresher — per account, ever). The winner warms the
+    // proactive refresher so a dispatch never waits on a cold exchange;
+    // the handle-based 0.5.17 lifecycle keeps exactly one live task.
+    match state
+        .agent_dispatch_providers
+        .entry(entry.user_key.clone())
+    {
+        dashmap::mapref::entry::Entry::Occupied(e) => Ok(e.get().clone()),
+        dashmap::mapref::entry::Entry::Vacant(e) => {
+            e.insert(provider.clone());
+            provider.spawn_proactive_refresh(&audience);
+            Ok(provider)
+        }
+    }
 }
 
 /// Resolve the dispatch target and rebuild the inner request headers with
@@ -191,30 +169,28 @@ async fn dispatch_context_inner(
         ));
     }
 
+    let audience = dispatch_audience(auth);
     if force_refresh {
-        // The 401 retry's fresh exchange must not race the stale entry.
-        state.agent_dispatch_tokens.remove(&entry.user_key);
-    } else if let Some(kv) = state.agent_dispatch_tokens.get(&entry.user_key) {
-        let (tok, exp) = kv.value();
-        // Proactive refresh: present the cached Bearer only while it has
-        // more than T-120s (± per-process jitter) of REAL life left; inside
-        // the horizon the next dispatch re-exchanges before the edge.
-        if within_refresh_horizon(*exp, std::time::Instant::now(), refresh_jitter()) {
-            inner.insert(
-                header::AUTHORIZATION,
-                format!("Bearer {tok}").parse().map_err(|_| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "header build".to_string(),
-                    )
-                })?,
-            );
-            inner.remove(header::COOKIE);
-            return Ok((inner, entry.clone()));
+        // The 401 retry's fresh exchange must not race the stale entry:
+        // invalidate ONLY this account's audience slot (form C — the
+        // re-exchange is invalidate + get_token; sibling accounts and
+        // audiences are untouched).
+        if let Some(p) = state.agent_dispatch_providers.get(&entry.user_key) {
+            p.invalidate(&audience).await;
         }
     }
 
-    let token = mint_dispatch_token(state, auth, &entry).await?;
+    // The provider serves a cached Bearer while it outlives the serve
+    // floor (real exp − buffer − proactive horizon ± jitter) and renews
+    // via the refresh_token grant inside the floor — a dispatch never
+    // presents a dying token and a renewal never churns a session.
+    let provider = dispatch_provider(state, auth, &entry).await?;
+    let token = provider.get_token(&audience).await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("agent token exchange failed: {e}"),
+        )
+    })?;
     inner.insert(
         header::AUTHORIZATION,
         format!("Bearer {token}").parse().map_err(|_| {
@@ -702,63 +678,10 @@ mod tests {
     }
 
     // ── credential-layer hardening (199c4801/9618b41c; spec c35042bb) ────
-
-    #[test]
-    fn jwt_real_exp_parses_the_payload_exp() {
-        use base64::Engine as _;
-        let payload = serde_json::json!({ "exp": 1_234_567_890_u64 }).to_string();
-        let token = format!(
-            "hdr.{}.sig",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
-        );
-        assert_eq!(jwt_real_exp(&token), Some(1_234_567_890));
-    }
-
-    #[test]
-    fn jwt_real_exp_returns_none_for_unparsable_payloads() {
-        assert_eq!(jwt_real_exp("not-a-jwt"), None);
-        assert_eq!(jwt_real_exp("hdr.!!!not-base64!!!.sig"), None);
-        use base64::Engine as _;
-        let no_exp = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"sub":"x"}"#);
-        assert_eq!(jwt_real_exp(&format!("hdr.{no_exp}.sig")), None);
-    }
-
-    #[test]
-    fn refresh_jitter_is_stable_per_process_and_bounded() {
-        let a = refresh_jitter();
-        let b = refresh_jitter();
-        assert_eq!(a, b, "one draw per process, applied consistently");
-        assert!(a <= std::time::Duration::from_secs(15));
-    }
-
-    #[test]
-    fn within_refresh_horizon_gates_proactive_refresh() {
-        let now = std::time::Instant::now();
-        // 200s of real life: outside the T-120s horizon — present the cache.
-        assert!(within_refresh_horizon(
-            now + std::time::Duration::from_secs(200),
-            now,
-            std::time::Duration::from_secs(0)
-        ));
-        // 100s of real life: inside the horizon — re-exchange proactively.
-        assert!(!within_refresh_horizon(
-            now + std::time::Duration::from_secs(100),
-            now,
-            std::time::Duration::from_secs(0)
-        ));
-        // The jitter can only move the horizon EARLIER (never past T-120s).
-        assert!(within_refresh_horizon(
-            now + std::time::Duration::from_secs(200),
-            now,
-            std::time::Duration::from_secs(15)
-        ));
-        // 130s of life with a 15s jitter is inside the horizon (130 < 135).
-        assert!(!within_refresh_horizon(
-            now + std::time::Duration::from_secs(130),
-            now,
-            std::time::Duration::from_secs(15)
-        ));
-    }
+    // The jwt_real_exp / refresh_jitter / within_refresh_horizon unit pins
+    // retired with the hand-rolled machinery they pinned (form C): that
+    // lifecycle is OWNED by pep::AccountTokenProvider now and is pinned at
+    // the wire in pep tests/multi_audience.rs + the form C pins below.
 
     #[tokio::test]
     async fn run_dispatch_open_mode_401_is_single_shot() {
@@ -790,6 +713,237 @@ mod tests {
             calls.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "open mode is single-shot — no credential, no retry"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Form C pins (CPO ruling 7cbbe19d/ADD447): the dispatch token path runs
+    // on per-account pep::AccountTokenProviders. The observable is THE WIRE
+    // — a real pep provider against a mock IdP whose exchange counter counts
+    // NEW OAuth2 sessions (the churn the cure kills) — never a stub's
+    // internal state.
+    // -----------------------------------------------------------------------
+
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    fn b64(data: &[u8]) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+    }
+
+    /// Unsigned JWT with `exp` = now + `lifetime_secs` (payload inspection
+    /// only — the resource server never sees these tokens in this pin set).
+    fn mint_jwt(lifetime_secs: u64, jti: usize) -> String {
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + lifetime_secs;
+        let header = b64(br#"{"alg":"none","typ":"JWT"}"#);
+        let payload = b64(format!(r#"{{"exp":{exp},"jti":{jti}}}"#).as_bytes());
+        format!("{header}.{payload}.sig")
+    }
+
+    struct MockIdp {
+        issuer: String,
+        exchanges: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl MockIdp {
+        /// Discovery + RFC 8693 token endpoint over a raw TcpListener (no
+        /// new deps; the pep tests/multi_audience.rs pattern). Every exchange
+        /// mints a distinct JWT and increments the session counter.
+        async fn spawn() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let issuer = format!("http://{addr}");
+            let exchanges = std::sync::Arc::new(AtomicUsize::new(0));
+            let n = std::sync::Arc::new(AtomicUsize::new(0));
+            let ex = exchanges.clone();
+            let ctr = n.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut sock, _) = match listener.accept().await {
+                        Ok(x) => x,
+                        Err(_) => continue,
+                    };
+                    let ex = ex.clone();
+                    let ctr = ctr.clone();
+                    tokio::spawn(async move {
+                        let mut data = Vec::new();
+                        let mut body_needed = 0usize;
+                        loop {
+                            let mut chunk = [0u8; 4096];
+                            match tokio::io::AsyncReadExt::read(&mut sock, &mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(k) => {
+                                    data.extend_from_slice(&chunk[..k]);
+                                    let head_end = data
+                                        .windows(4)
+                                        .position(|w| w == b"\r\n\r\n")
+                                        .map(|p| p + 4);
+                                    if let Some(head_end) = head_end {
+                                        if body_needed == 0 {
+                                            let head = String::from_utf8_lossy(&data[..head_end]);
+                                            body_needed = head
+                                                .lines()
+                                                .find_map(|l| {
+                                                    let (nm, v) = l.split_once(':')?;
+                                                    nm.eq_ignore_ascii_case("content-length")
+                                                        .then(|| v.trim().parse().ok())?
+                                                })
+                                                .unwrap_or(0);
+                                        }
+                                        if data.len() >= head_end + body_needed {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if data.is_empty() {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&data).to_string();
+                        let first_line = req.lines().next().unwrap_or("").to_string();
+                        let resp = if first_line.starts_with("POST /token") {
+                            // RFC 8693 exchange — a NEW OAuth2 session.
+                            ex.fetch_add(1, AtomicOrdering::SeqCst);
+                            let jti = ctr.fetch_add(1, AtomicOrdering::SeqCst);
+                            let jwt = mint_jwt(900, jti);
+                            let body = format!(
+                                r#"{{"access_token":"{jwt}","token_type":"Bearer","expires_in":900,"refresh_token":"rt-{jti}"}}"#
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else {
+                            // Discovery document (jwks_uri REQUIRED).
+                            let host = req
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("host:"))
+                                .and_then(|l| l.split_once(':'))
+                                .map(|(_, v)| v.trim().to_string())
+                                .unwrap_or_default();
+                            let issuer_path = format!("http://{host}");
+                            let body = format!(
+                                r#"{{"issuer":"{issuer_path}","jwks_uri":"{issuer_path}/jwks","token_endpoint":"{issuer_path}/token"}}"#
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        };
+                        use tokio::io::AsyncWriteExt as _;
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            });
+            Self { issuer, exchanges }
+        }
+
+        fn exchange_count(&self) -> usize {
+            self.exchanges.load(AtomicOrdering::SeqCst)
+        }
+    }
+
+    fn auth_state(issuer: &str) -> std::sync::Arc<crate::auth::AuthState> {
+        let config_toml = format!(
+            "[dev]\nlocal_dev_mode = true\n\n[oidc]\nissuer_url = \"{issuer}\"\nclient_id = \"trustee-api\"\n"
+        );
+        let config = crate::auth::AuthConfig::from_toml(&config_toml)
+            .expect("dev+oidc TOML must parse");
+        std::sync::Arc::new(crate::auth::AuthState::new(config))
+    }
+
+    fn dispatch_state(
+        issuer: &str,
+    ) -> (ServerState, std::sync::Arc<crate::auth::AuthState>) {
+        let (session, _rx) = trustee_core::session::Session::new();
+        let (ws_tx, _ws_rx) = tokio::sync::broadcast::channel::<String>(16);
+        let auth = auth_state(issuer);
+        let state = ServerState::new(session, ws_tx, Some(auth.clone()));
+        (state, auth)
+    }
+
+    fn entry(user_key: &str, issuer: &str) -> ThqDispatchEntry {
+        ThqDispatchEntry {
+            user_key: user_key.to_string(),
+            service_token: Some("agent-service-token".to_string()),
+            issuer_url: Some(issuer.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn form_c_dispatch_mints_once_per_account_and_force_refresh_re_exchanges_once() {
+        let idp = MockIdp::spawn().await;
+        let (state, auth) = dispatch_state(&idp.issuer);
+        let e = entry("agent-sub-a", &idp.issuer);
+        state.thq_dispatch.insert("agent-a".to_string(), e.clone());
+        let aud = dispatch_audience(&auth);
+
+        // Dispatch #1: the provider is created, mints ONCE.
+        let p1 = dispatch_provider(&state, &auth, &e).await.unwrap();
+        let t1 = p1.get_token(&aud).await.unwrap();
+        assert_eq!(idp.exchange_count(), 1, "first dispatch = one exchange");
+
+        // Dispatch #2: SAME provider (one per account), SAME cached Bearer,
+        // ZERO new sessions — the churn the cure kills.
+        let p2 = dispatch_provider(&state, &auth, &e).await.unwrap();
+        let t2 = p2.get_token(&aud).await.unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&p1, &p2),
+            "ONE provider per agent account"
+        );
+        assert_eq!(t2, t1, "second dispatch serves the cached Bearer");
+        assert_eq!(idp.exchange_count(), 1, "cache hit mints NO new session");
+
+        // The 401 retry (force_refresh = invalidate + get_token): exactly
+        // ONE new exchange, a DIFFERENT bearer on the wire.
+        p1.invalidate(&aud).await;
+        let t3 = p1.get_token(&aud).await.unwrap();
+        assert_ne!(t3, t1, "the retry's bearer changed on the wire");
+        assert_eq!(idp.exchange_count(), 2, "retry = exactly one re-exchange");
+
+        // A sibling account is independent: its own provider, its own mint,
+        // and A's invalidate never sweeps B.
+        let eb = entry("agent-sub-b", &idp.issuer);
+        state.thq_dispatch.insert("agent-b".to_string(), eb.clone());
+        let pb = dispatch_provider(&state, &auth, &eb).await.unwrap();
+        assert!(
+            !std::sync::Arc::ptr_eq(&p1, &pb),
+            "different accounts get different providers"
+        );
+        let tb = pb.get_token(&aud).await.unwrap();
+        assert_eq!(idp.exchange_count(), 3, "B mints its own session");
+        p1.invalidate(&aud).await;
+        let tb2 = pb.get_token(&aud).await.unwrap();
+        assert_eq!(tb2, tb, "B's cache survived A's invalidate");
+        assert_eq!(idp.exchange_count(), 3, "no sibling sweep, ever");
+    }
+
+    #[tokio::test]
+    async fn form_c_dispatch_provider_carries_the_agent_issuer_vhost() {
+        // The issuer-vhost law (verified live 2026-08-30): Kanidm binds token
+        // exchange to the client origin — the provider's AccountConfig must
+        // carry the AGENT'S OWN overlay issuer, never the auth issuer.
+        let idp = MockIdp::spawn().await;
+        let (state, auth) = dispatch_state("https://auth-issuer.example.com");
+        let mut e = entry("agent-sub-vhost", &idp.issuer);
+        e.issuer_url = Some("https://agent-vhost.example.com".to_string());
+        let p = dispatch_provider(&state, &auth, &e).await.unwrap();
+        let dbg = format!("{p:?}");
+        assert!(
+            dbg.contains("agent-vhost.example.com"),
+            "provider issuer must be the agent's own vhost, got: {dbg}"
+        );
+        assert!(
+            !dbg.contains("auth-issuer.example.com"),
+            "the auth issuer must NOT leak into the dispatch provider"
         );
     }
 }

@@ -368,14 +368,19 @@ pub struct ServerState {
     mcp_build_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// 16F: THQ per-agent dispatch table (agent_name → target), boot-populated.
     pub thq_dispatch: Arc<DashMap<String, ThqDispatchEntry>>,
-    /// 16F: cached impersonation Bearers per agent user_key
-    /// `(token, expires_at)` — keyed on the exchanged JWT's REAL `exp` claim
-    /// (payload-parsed, never the `expires_in` estimate), proactively
-    /// refreshed at T-120s before expiry (±15s per-process jitter), and
-    /// invalidated + re-minted by the budget-of-one 401 retry in the
-    /// xagent dispatch wrappers (199c4801/9618b41c; elimination spec
-    /// fb82b866 response c35042bb leg L2).
-    pub agent_dispatch_tokens: Arc<DashMap<String, (String, std::time::Instant)>>,
+    /// 16F + form C (CPO ruling 7cbbe19d/ADD447): per-agent-user dispatch
+    /// token providers — ONE [`pep::AccountTokenProvider`] per service
+    /// ACCOUNT (the agent-user), keyed by its stable user_key. The provider
+    /// owns the whole token lifecycle the old hand-rolled path duplicated:
+    /// real-JWT-`exp` caching with a serve floor that can never present a
+    /// dying Bearer, `refresh_token` renewals (the SAME OAuth2 session
+    /// renewed — the old per-dispatch RFC 8693 exchange minted a NEW session
+    /// per cache miss and was a session-churn SOURCE as well as a revocation
+    /// victim), the single-flight mint gate, and per-mint journaling. The
+    /// budget-of-one 401 retry invalidates ONLY this account's audience slot
+    /// and re-gets (invalidate+get_token) — sibling accounts untouched.
+    pub agent_dispatch_providers:
+        Arc<DashMap<String, Arc<pep::AccountTokenProvider>>>,
 }
 
 impl ServerState {
@@ -427,7 +432,7 @@ impl ServerState {
             mcp_loaders: Arc::new(DashMap::new()),
             mcp_build_locks: Arc::new(DashMap::new()),
             thq_dispatch: Arc::new(DashMap::new()),
-            agent_dispatch_tokens: Arc::new(DashMap::new()),
+            agent_dispatch_providers: Arc::new(DashMap::new()),
         }
     }
 

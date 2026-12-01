@@ -927,44 +927,18 @@ pub async fn check_dispatch_admin(
     Ok(())
 }
 
-impl AuthState {
-    /// 16F: exchange an agent-user's Kanidm service token for a short-lived
-    /// access token carrying `role=agent`, usable as the impersonated Bearer
-    /// on the inner dispatch. Same grant the MCP credentials use (verified
-    /// RFC 8693 shape); enrichment in `validate_token` resolves the role.
-    ///
-    /// `issuer_url` MUST be the service-account issuer: Kanidm binds token
-    /// exchange to the client origin — the `[oidc]` auth issuer host serves
-    /// logins but rejects exchange with `invalid_request`, while the
-    /// `[mcp.credentials.*]` service issuer (see
-    /// `ServerState::service_issuer`) accepts it (verified live 2026-08-30:
-    /// same token, 200 vs 400).
-    pub async fn exchange_agent_token(
-        &self,
-        issuer_url: &str,
-        service_token: &str,
-    ) -> Result<(String, u64), StatusCode> {
-        let tr = self
-            .oidc_client
-            .exchange_token(
-                issuer_url,
-                &self.config.client_id,
-                None, // public client — no secret (Kanidm rejects one)
-                service_token,
-                &self.config.client_id,
-                Some("openid groups"),
-            )
-            .await
-            .map_err(|e| {
-                tracing::error!(
-                    "xagent dispatch: agent token exchange FAILED at {issuer_url}: {} — impersonation unavailable",
-                    e
-                );
-                StatusCode::BAD_GATEWAY
-            })?;
-        Ok((tr.access_token, tr.expires_in.unwrap_or(900)))
-    }
-}
+// 16F/form C (CPO ruling 7cbbe19d/ADD447): the raw per-dispatch
+// `exchange_agent_token` (a fresh RFC 8693 exchange on EVERY cache miss —
+// a NEW OAuth2 session per mint, a session-churn source as well as a
+// revocation victim) is GONE. The dispatch path now runs on per-account
+// `pep::AccountTokenProvider`s (xagent.rs `dispatch_provider`): cached
+// real-exp Bearers, `refresh_token` renewals (same session, no churn),
+// single-flight mints, and the budget-of-one 401 retry as
+// invalidate+get_token. The issuer-vhost lesson it carried (Kanidm binds
+// token exchange to the client origin — the agent's OWN overlay issuer
+// accepts the exchange, the `[oidc]` auth issuer rejects it with
+// `invalid_request`; verified live 2026-08-30) now lives in the provider's
+// AccountConfig.
 
 /// Check authentication for a protected endpoint.
 ///
@@ -1537,7 +1511,11 @@ async fn mcp_login_handler(
     };
 
     // Build PKCE pair using a separate PkceCookieManager for MCP
-    let oidc_client = OidcClient::new();
+    // pep 0.5.23 follow-up (Ravand's lane, named in the 0.5.23 ship): reuse
+    // the auth-layer singleton instead of a per-request OidcClient::new() —
+    // one bounded HTTP pool + a warm per-issuer discovery cache, instead of
+    // a fresh pool and a fresh discovery fetch on every MCP web-login call.
+    let oidc_client = auth.oidc_client.clone();
     let verifier = OidcClient::generate_code_verifier();
     let challenge = OidcClient::generate_code_challenge(&verifier);
     let oauth_state = OidcClient::generate_state();
@@ -1663,7 +1641,11 @@ async fn mcp_callback_handler(
         "Exchanging MCP authorization code for tokens (credential={})",
         cred_name
     );
-    let oidc_client = OidcClient::new();
+    // pep 0.5.23 follow-up (Ravand's lane, named in the 0.5.23 ship): reuse
+    // the auth-layer singleton instead of a per-request OidcClient::new() —
+    // one bounded HTTP pool + a warm per-issuer discovery cache, instead of
+    // a fresh pool and a fresh discovery fetch on every MCP web-login call.
+    let oidc_client = auth.oidc_client.clone();
     let token_response = oidc_client
         .exchange_code_for_tokens(&mcp_client_config, &code, Some(&verifier))
         .await
