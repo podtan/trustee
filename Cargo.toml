@@ -1,6 +1,6 @@
 [package]
 name = "trustee"
-version = "0.23.22"
+version = "0.23.23"
 edition = "2021"
 description = "A general-purpose agent that can morph into different specialized agents using WASM lifecycle plugins"
 license = "MIT OR Apache-2.0"
@@ -18,7 +18,7 @@ path = "src/main.rs"
 [features]
 default = []  # No TUI/Web by default - keeps binary small
 tui = ["dep:ratatui", "dep:crossterm", "dep:tokio-util", "dep:trustee-tui"]
-web = ["dep:trustee-api", "dep:tracing", "dep:tracing-subscriber"]
+web = ["dep:trustee-api", "dep:tracing", "dep:tracing-subscriber", "dep:tracing-appender"]
 wasm = ["abk/wasm"]
 
 [dependencies]
@@ -54,6 +54,8 @@ trustee-api = { version = "0.20.18", path = "crates/trustee-api", optional = tru
 # Tracing for web server logging (optional, used by trustee-api)
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", optional = true }
+# Daily file sink for web-mode tracing lines (the TTY-only gap, 6f46024c)
+tracing-appender = { version = "0.2", optional = true }
 # Self-upgrade tool (always enabled — `trustee upgrade` subcommand)
 trustee-upgrade = { version = "0.1.2", path = "crates/trustee-upgrade" }
 

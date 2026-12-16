@@ -739,11 +739,40 @@ async fn run_web_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     let logger = abk::observability::Logger::new(None, None)?;
     abk::observability::init_global_logger(logger);
 
-    // Initialize tracing subscriber for axum
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .with_target(false)
+    // Initialize tracing subscriber for axum — stdout + a daily file sink.
+    // THE TRACING FILE-SINK LAW (paydar 6f46024c, elan forensics 2026-12-16):
+    // the MCP-loader rebuild lines (tracing::info!, trustee-api state.rs)
+    // lived ONLY on the engine's TTY (history-limited tmux pane) — the
+    // runtime-side forensics windows were unreadable from the seat. The sink
+    // rides the interaction-log dir ($HOME/.trustee/logs/); stdout keeps
+    // flowing for the operator pane. Non-blocking writer: no file I/O on the
+    // axum hot path; ANSI stripped from the file (grep-clean).
+    let logs_dir = std::env::var("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".trustee").join("logs"))
+        .unwrap_or_else(|_| std::path::PathBuf::from(".trustee/logs"));
+    let _ = std::fs::create_dir_all(&logs_dir);
+    let tracing_file = tracing_appender::rolling::daily(&logs_dir, "trustee-tracing.log");
+    let (tracing_file_writer, _tracing_file_guard) = tracing_appender::non_blocking(tracing_file);
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    use tracing_subscriber::Layer as _;
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(false)
+                .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(tracing_file_writer)
+                .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
+        )
         .init();
+    // _tracing_file_guard is held for the process lifetime: the non-blocking
+    // worker stops (and buffered lines are lost) when the guard drops, and
+    // run_web_mode lives until server shutdown.
 
     // Load config and secrets (same logic as TUI mode)
     let agent_name = "trustee";
