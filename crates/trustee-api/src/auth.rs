@@ -244,6 +244,18 @@ const CACHE_EXP_GRACE_SECS: i64 = 120;
 /// token lifetime. Bounds staleness of role/group enrichment changes.
 const CACHE_TTL_SECS: i64 = 300;
 
+/// trustee-api 0.20.20 (Rahnama triage 2026-12-23 on the thq W328 specimen):
+/// how long a DEGRADED validation — role/group enrichment FAILED, the
+/// principal is role-less and Cedar fail-closes it — stays cached. The
+/// W328 specimen: an IdP blip of 80 s left THQ's control lane on this
+/// engine DENIED for ~5 min AFTER the IdP answered again, journal-silent on
+/// every hit. THE PRODUCT BAR: a degraded validation never outlives the
+/// IdP's recovery by more than ~30 s. The short TTL (over not caching at
+/// all) also bounds the re-enrichment rate on a recovering IdP — one
+/// attempt per token per 30 s, no herd at the moment the IdP is most
+/// fragile. A constant, not a knob.
+const DEGRADED_CACHE_TTL_SECS: i64 = 30;
+
 /// Maximum cached tokens — bounded memory on a long-running daemon.
 const CACHE_MAX_ENTRIES: usize = 1024;
 
@@ -304,8 +316,8 @@ impl ValidationCache {
     /// Store a fresh validation result with
     /// `valid_until = min(exp - grace, now + ttl)`. A near-expiry token is
     /// inserted harmlessly — `get` filters by time, so it is born stale.
-    fn put(&self, key: [u8; 16], claims: JwtClaims, now: i64) {
-        let valid_until = (claims.exp - CACHE_EXP_GRACE_SECS).min(now + CACHE_TTL_SECS);
+    fn put_with_ttl(&self, key: [u8; 16], claims: JwtClaims, now: i64, ttl: i64) {
+        let valid_until = (claims.exp - CACHE_EXP_GRACE_SECS).min(now + ttl);
         let mut inner = self.inner.lock().expect("validation cache poisoned");
         if inner.entries.len() >= CACHE_MAX_ENTRIES {
             // Prefer dropping expired entries; if the map is all-hot, clear
@@ -317,6 +329,18 @@ impl ValidationCache {
             }
         }
         inner.entries.insert(key, (claims, valid_until));
+    }
+
+    /// Store a HEALTHY validation (enrichment succeeded) for CACHE_TTL_SECS.
+    fn put(&self, key: [u8; 16], claims: JwtClaims, now: i64) {
+        self.put_with_ttl(key, claims, now, CACHE_TTL_SECS);
+    }
+
+    /// Store a DEGRADED validation (enrichment failed → role-less principal)
+    /// for DEGRADED_CACHE_TTL_SECS only — a hit on it denies, so it must not
+    /// outlive the IdP's recovery. Same expiry floor (exp - grace) as `put`.
+    fn put_degraded(&self, key: [u8; 16], claims: JwtClaims, now: i64) {
+        self.put_with_ttl(key, claims, now, DEGRADED_CACHE_TTL_SECS);
     }
 
     /// True on first sight of (sub, issuer) — the one chance to log at INFO.
@@ -443,28 +467,40 @@ impl AuthState {
     /// `min(exp-120s, now+300s)`, cap 1024) so polling clients stop paying a
     /// double validation + log line per request. AUTHN only: callers MUST
     /// still run Cedar authorization per request (`check_auth` does).
+    /// A DEGRADED result (enrichment failed — the principal is role-less and
+    /// every Cedar check denies it) is cached for DEGRADED_CACHE_TTL_SECS
+    /// (30 s) instead: a hit on a degraded result denies, so it must not
+    /// outlive the IdP's recovery (the W328 specimen: ~5 min of silent
+    /// denial after an 80-s IdP blip).
     pub async fn validate_token_flexible(&self, token: &str) -> anyhow::Result<JwtClaims> {
         let key = validation_cache_key(token);
         let now = unix_now();
         if let Some(cached) = self.validation_cache.get(&key, now) {
             return Ok(cached);
         }
-        let claims = self.validate_token_flexible_uncached(token).await?;
-        self.validation_cache.put(key, claims.clone(), now);
+        let (claims, degraded) = self.validate_token_flexible_uncached(token).await?;
+        if degraded {
+            self.validation_cache.put_degraded(key, claims.clone(), now);
+        } else {
+            self.validation_cache.put(key, claims.clone(), now);
+        }
         Ok(claims)
     }
 
-    async fn validate_token_flexible_uncached(&self, token: &str) -> anyhow::Result<JwtClaims> {
-        match self.validate_token(token).await {
-            Ok(claims) => Ok(claims),
+    /// The uncached leg: the claims plus whether the WINNING validation was
+    /// degraded (enrichment failed). A failed attempt's flag never matters —
+    /// only the attempt that produced the returned claims.
+    async fn validate_token_flexible_uncached(&self, token: &str) -> anyhow::Result<(JwtClaims, bool)> {
+        match self.validate_token_on_flagged(&self.config.issuer_url, token).await {
+            Ok(won) => Ok(won),
             Err(primary) => {
                 let mut last = primary;
                 for si in &self.issuer_fallbacks {
                     if *si == self.config.issuer_url {
                         continue; // primary already tried it
                     }
-                    match self.validate_token_on(si, token).await {
-                        Ok(claims) => {
+                    match self.validate_token_on_flagged(si, token).await {
+                        Ok((claims, degraded)) => {
                             // c41eb9d7: this used to log INFO per request — an
                             // idle-poll terminal flood. One INFO on first
                             // sight of (sub, issuer), DEBUG afterwards.
@@ -483,7 +519,7 @@ impl AuthState {
                                     who
                                 );
                             }
-                            return Ok(claims);
+                            return Ok((claims, degraded));
                         }
                         Err(e) => last = e,
                     }
@@ -507,6 +543,19 @@ impl AuthState {
         issuer_url: &str,
         token: &str,
     ) -> anyhow::Result<JwtClaims> {
+        self.validate_token_on_flagged(issuer_url, token)
+            .await
+            .map(|(claims, _)| claims)
+    }
+
+    /// [`Self::validate_token_on`] with the degraded flag: `true` when the
+    /// role/group enrichment FAILED (the claims are authn-valid but carry
+    /// no role/groups — Cedar fail-closes the principal).
+    async fn validate_token_on_flagged(
+        &self,
+        issuer_url: &str,
+        token: &str,
+    ) -> anyhow::Result<(JwtClaims, bool)> {
         let mut claims = self
             .resource_server
             .validate_jwt_with_options(
@@ -522,18 +571,23 @@ impl AuthState {
         // 2de5d1eb: this used to be `let _ =` — a silent role-less principal
         // that Cedar then fail-closed DENIED with `matched policies: []` and
         // zero diagnosis. Enrichment failure must SCREAM.
-        if let Err(e) = self
+        let degraded = if let Err(e) = self
             .resource_server
             .enrich_claims_with_userinfo(&mut claims, token, issuer_url, None)
             .await
         {
             tracing::error!(
                 "userinfo enrichment FAILED for sub {}: {} — principal carries NO role/groups; \
-                 with Cedar enabled every request will be DENIED until enrichment succeeds",
+                 with Cedar enabled every request will be DENIED until enrichment succeeds \
+                 (the degraded result is cached for {}s only — re-enriched on the next request after that)",
                 claims.sub,
-                e
+                e,
+                DEGRADED_CACHE_TTL_SECS
             );
-        }
+            true
+        } else {
+            false
+        };
 
         // PEP only merges groups/role from userinfo. If name/email are missing
         // (Kanidm JWTs only contain sub), fetch them from userinfo directly.
@@ -542,7 +596,7 @@ impl AuthState {
                 .await;
         }
 
-        Ok(claims)
+        Ok((claims, degraded))
     }
 
     /// Fetch name/email/preferred_username from the OIDC userinfo endpoint
@@ -2569,5 +2623,43 @@ mod validation_cache_tests {
             validation_cache_key("secret"),
             validation_cache_key("secret")
         );
+    }
+
+    /// trustee-api 0.20.20 (the thq W328 specimen; Rahnama's bar): a
+    /// DEGRADED validation (enrichment failed → role-less principal, every
+    /// Cedar check denies it) is served for 30 s, never the 300-s healthy
+    /// TTL — it must not outlive the IdP's recovery by more than ~30 s.
+    /// A healthy entry keeps its 300 s untouched.
+    #[test]
+    fn degraded_entry_expires_in_30s_healthy_keeps_300s() {
+        let cache = ValidationCache::new();
+        let now = unix_now();
+        let dk = validation_cache_key("token-degraded");
+        let hk = validation_cache_key("token-healthy");
+        cache.put_degraded(dk, claims_with(900, "thq-degraded"), now);
+        cache.put(hk, claims_with(900, "thq-healthy"), now);
+
+        // Inside both windows: served (the hit still denies — the cache is
+        // AUTHN-only; the point is how SOON the next request re-enriches).
+        assert!(cache.get(&dk, now + 29).is_some(), "degraded: served inside 30 s");
+        assert!(cache.get(&hk, now + 29).is_some());
+        // 31 s: the degraded entry is GONE (the IdP's recovery is picked up
+        // on the next request); the healthy entry is still served.
+        assert!(cache.get(&dk, now + 31).is_none(), "degraded: must not outlive 30 s");
+        assert!(cache.get(&hk, now + 299).is_some(), "healthy: the 300-s TTL is untouched");
+        assert!(cache.get(&hk, now + 301).is_none(), "healthy: expires at 300 s");
+        assert_eq!(DEGRADED_CACHE_TTL_SECS, 30, "the bar: ~30 s");
+    }
+
+    /// The degraded TTL never extends a near-expiry token past the exp
+    /// grace floor — a degraded entry obeys the same floor as `put`.
+    #[test]
+    fn degraded_entry_obeys_the_exp_grace_floor() {
+        let cache = ValidationCache::new();
+        let now = unix_now();
+        let dk = validation_cache_key("token-near-expiry");
+        cache.put_degraded(dk, claims_with(100, "thq-near-expiry"), now);
+        // exp - 120 s is already past → born stale, never served.
+        assert!(cache.get(&dk, now).is_none());
     }
 }
