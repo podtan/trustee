@@ -168,6 +168,16 @@ pub struct SessionListItem {
     /// checkpoint-chain name does — so a card whose name changed without this
     /// hint looks like it silently renamed. 0 = never rotated.
     pub handoff_count: u32,
+    /// RULING K / ADD569-570 (the async arm contract §2): the first turn's
+    /// engine-set state — `pending` / `running` / `complete` / `failed` —
+    /// absent when no async arm ever recorded one (every sync-armed session).
+    /// The ack is never the signal; THIS is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_turn: Option<String>,
+    /// The failure reason when `first_turn` is `failed` ("prep timeout",
+    /// "engine restart", the engine's own error text, "cancelled").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_turn_reason: Option<String>,
 }
 
 /// Errors from multi-session operations.
@@ -357,6 +367,14 @@ pub struct ServerState {
     /// Global concurrency limiter — limits the number of simultaneous workflows
     /// across all users. Default: 8 concurrent workflows.
     pub workflow_semaphore: Arc<tokio::sync::Semaphore>,
+    /// RULING K / ADD569-570 + ADD570: the async arm's ENGINE-OWNED prep
+    /// deadline — a prep (mint → semaphore → loader → spawn) that has not
+    /// reached `running` within this window writes `first_turn = failed,
+    /// reason "prep timeout"`. Data, not code: `[users].prep_timeout_secs`
+    /// at boot; default 900 s; floored at the ADD523 arm floor (180 s) so the
+    /// deadline can never manufacture a failure the arm budget would have
+    /// survived.
+    pub prep_timeout: std::time::Duration,
     /// Maximum number of concurrent sessions per user. Default: 4.
     pub max_sessions_per_user: usize,
     /// Whether per-user config overlays may override the `[llm]` section.
@@ -382,6 +400,11 @@ pub struct ServerState {
     pub agent_dispatch_providers:
         Arc<DashMap<String, Arc<pep::AccountTokenProvider>>>,
 }
+
+/// ADD570 — the async arm's prep deadline defaults (data, overridable at boot).
+pub const PREP_TIMEOUT_DEFAULT_SECS: u64 = 900;
+/// ADD570 — the deadline's floor: never shorter than the ADD523 arm budget.
+pub const PREP_TIMEOUT_FLOOR_SECS: u64 = 180;
 
 impl ServerState {
     /// Create new shared state from a default session, broadcast sender, and optional auth.
@@ -427,6 +450,7 @@ impl ServerState {
             secrets: None,
             build_info: None,
             workflow_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            prep_timeout: std::time::Duration::from_secs(PREP_TIMEOUT_DEFAULT_SECS),
             max_sessions_per_user: 4,
             allow_llm_overlay: false,
             mcp_loaders: Arc::new(DashMap::new()),
@@ -502,6 +526,31 @@ impl ServerState {
     /// Default: `false` (overlays limited to `[mcp]`).
     pub fn with_allow_llm_overlay(mut self, allow: bool) -> Self {
         self.allow_llm_overlay = allow;
+        self
+    }
+
+    /// ADD570: set the async arm's prep deadline from config. A value below
+    /// [`PREP_TIMEOUT_FLOOR_SECS`] is corrected LOUD ONCE here (the v0.15.11
+    /// knob's load-time pattern) — never per arm.
+    pub fn with_prep_timeout_secs(mut self, secs: u64) -> Self {
+        let clamped = secs.max(PREP_TIMEOUT_FLOOR_SECS);
+        if clamped != secs {
+            tracing::warn!(
+                "[users].prep_timeout_secs = {} is BELOW the floor {}s (the ADD523 arm budget) — clamped to {}s (ADD570)",
+                secs,
+                PREP_TIMEOUT_FLOOR_SECS,
+                clamped
+            );
+        }
+        self.prep_timeout = std::time::Duration::from_secs(clamped);
+        self
+    }
+
+    /// Test-only: an arbitrary deadline (the floor is a production invariant,
+    /// the fixtures need milliseconds).
+    #[cfg(test)]
+    pub fn with_prep_timeout_for_test(mut self, d: std::time::Duration) -> Self {
+        self.prep_timeout = d;
         self
     }
 
@@ -906,6 +955,15 @@ impl ServerState {
         session.session_id = Some(chain_id.to_string());
         session.resume_info = Some(info);
         session.session_name = None; // display name re-derives from metadata
+        // RULING K §2 (the async arm contract): a surviving in-flight marker
+        // means the engine died with this chain's FIRST turn Running — the
+        // rebuilt session names the kill instead of resetting to nothing.
+        if session.mark_first_turn_killed_by_restart() {
+            tracing::warn!(
+                "restored session {chain_id} (user {}) — its first turn was in flight when the engine died; first_turn=failed, reason \"engine restart\" (RULING K §2)",
+                user_key
+            );
+        }
 
         let (ws_tx_entry, _) = broadcast::channel::<String>(256);
         let now = chrono::Utc::now();
@@ -961,6 +1019,13 @@ impl ServerState {
                 trustee_core::types::WorkflowState::Cancelling => "Cancelling",
             };
             let last_active = entry.last_active.lock().await;
+            let (first_turn, first_turn_reason) = match &session.first_turn {
+                Some(ft) => (
+                    Some(ft.as_str().to_string()),
+                    ft.reason().map(str::to_string),
+                ),
+                None => (None, None),
+            };
             items.push(SessionListItem {
                 session_id: entry.key().clone(),
                 session_name: session.session_name.clone(),
@@ -968,6 +1033,8 @@ impl ServerState {
                 created_at: entry.created_at.to_rfc3339(),
                 last_active: last_active.to_rfc3339(),
                 handoff_count: session.handoff_count,
+                first_turn,
+                first_turn_reason,
             });
         }
         drop(user_sessions);

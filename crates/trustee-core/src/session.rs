@@ -15,7 +15,8 @@ use abk::context::RunContext;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::types::{
-    AutoHandoffConfig, BuildInfo, McpServerInfo, McpServerStatus, TuiMessage, WorkflowState,
+    AutoHandoffConfig, BuildInfo, FirstTurn, McpServerInfo, McpServerStatus, TuiMessage,
+    WorkflowState,
 };
 
 /// Truncate a first-command string into a display session name.
@@ -215,6 +216,15 @@ pub struct Session {
     /// None = use the default `[llm.provider]`.
     pub model: Option<String>,
 
+    /// RULING K / ADD569-570 (the async arm contract §2): the session's
+    /// FIRST turn as an engine-set state — `None` until an async arm is
+    /// accepted (202 → `Pending`), then moved only by the engine: the
+    /// spawn (`Running`), the workflow end (`Complete` / `Failed`), the
+    /// engine-owned prep deadline (`Failed { "prep timeout" }`), or the
+    /// resume path after an engine restart (`Failed { "engine restart" }`).
+    /// Read on the live listing + snapshot; never written from outside.
+    pub first_turn: Option<FirstTurn>,
+
     // --- Handoff rotation (post 0.9.16 bugs) ---
     /// Set to true immediately before the post-handoff briefing execute, so
     /// `execute_command` treats that run as a rotation rather than a fresh
@@ -283,6 +293,7 @@ impl Session {
             workflow_permit: None,
             identity: None,
             model: None,
+            first_turn: None,
             rotating_from_handoff: false,
             briefing_born: false,
             handoff_count: 0,
@@ -291,6 +302,64 @@ impl Session {
             )),
         };
         (session, workflow_rx)
+    }
+
+    /// RULING K §2 — settle an in-flight first turn at the workflow end.
+    /// `Running` is the only state this moves (a prep-deadline or restart
+    /// `Failed` already written is never overwritten by a late end signal;
+    /// `Complete` is written only here). Clears the in-flight marker.
+    fn settle_first_turn<F: FnOnce(&str) -> FirstTurn>(&mut self, to: F, reason: &str) {
+        if self.first_turn == Some(FirstTurn::Running) {
+            self.first_turn = Some(to(reason));
+            self.clear_first_turn_marker();
+        }
+    }
+
+    /// RULING K §2 — the on-disk in-flight marker: `{home}/first-turn-running/
+    /// {chain}` exists exactly while an async-armed first turn is Running.
+    /// The process-local state dies with the engine; the marker lets the
+    /// resume path name the kill ("engine restart") on the rebuilt session.
+    /// `None` without a user home or a chain id (tests, legacy sessions).
+    fn first_turn_marker_path(&self) -> Option<std::path::PathBuf> {
+        let home = self.home_dir.as_deref()?;
+        let chain = self.session_id.as_deref()?;
+        Some(home.join("first-turn-running").join(chain))
+    }
+
+    fn write_first_turn_marker(&self) {
+        if let Some(p) = self.first_turn_marker_path() {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Err(e) = std::fs::write(&p, b"running\n") {
+                tracing::debug!("first-turn marker not written ({}): {}", p.display(), e);
+            }
+        }
+    }
+
+    fn clear_first_turn_marker(&self) {
+        if let Some(p) = self.first_turn_marker_path() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    /// RULING K §2 — the RESUME path's leg: called on a session rebuilt from
+    /// a checkpoint chain. A surviving in-flight marker means the engine
+    /// process died with the first turn Running — the rebuilt session
+    /// carries `Failed { "engine restart" }` (never a silent reset to
+    /// nothing). Returns true when the marker was found.
+    pub fn mark_first_turn_killed_by_restart(&mut self) -> bool {
+        let Some(p) = self.first_turn_marker_path() else {
+            return false;
+        };
+        if !p.exists() {
+            return false;
+        }
+        let _ = std::fs::remove_file(&p);
+        self.first_turn = Some(FirstTurn::Failed {
+            reason: "engine restart".to_string(),
+        });
+        true
     }
 
     /// Parse auto-handoff configuration from the stored config TOML.
@@ -310,6 +379,9 @@ impl Session {
                 self.output_lines.push("⏹ Workflow cancelled".to_string());
                 self.output_lines.push("".to_string());
                 self.workflow_state = WorkflowState::Cancelling;
+                // RULING K §2: a cancelled first turn never produced the
+                // standing start's answer — the engine records the failure.
+                self.settle_first_turn(|r| FirstTurn::Failed { reason: r.to_string() }, "cancelled");
             }
             TuiMessage::OutputLine(line) => {
                 self.output_lines.push(line);
@@ -346,8 +418,17 @@ impl Session {
                     s.started_at = None;
                     s.reason = None;
                 }
+                // RULING K §2: the ONLY `Complete` writer — the engine's own
+                // workflow end. A zombie (turn dead, state complete) is
+                // impossible by construction.
+                self.settle_first_turn(|_| FirstTurn::Complete, "complete");
             }
             TuiMessage::WorkflowError(err) => {
+                // RULING K §2: settle BEFORE the reason moves into the line.
+                self.settle_first_turn(
+                    |r| FirstTurn::Failed { reason: r.to_string() },
+                    &err,
+                );
                 self.output_lines.push(format!("✗ Error: {}", err));
                 self.output_lines.push("".to_string());
                 if self.workflow_state == WorkflowState::Running {
@@ -666,6 +747,15 @@ impl Session {
 
         self.workflow_state = WorkflowState::Running;
         self.auto_scroll = true;
+
+        // RULING K §2: an async-armed first turn crosses Pending → Running
+        // HERE — the spawn is the engine's own act, and the chain id is
+        // derived by now (the marker names it). The in-flight marker lets
+        // the resume path name the restart kill after the process dies.
+        if self.first_turn == Some(FirstTurn::Pending) {
+            self.first_turn = Some(FirstTurn::Running);
+            self.write_first_turn_marker();
+        }
 
         self.cancel_token = CancellationToken::new();
         let child_token = self.cancel_token.clone();
@@ -1568,5 +1658,110 @@ mod compaction_status_tests {
             "workflow-end backstop must clear in_progress"
         );
         assert!(s.last.is_some(), "backstop keeps the durable last trace");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RULING K / ADD569-570 — the async arm contract §2: first_turn is engine-set
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod ruling_k_first_turn_tests {
+    use super::*;
+
+    fn running() -> Session {
+        let (mut s, _rx) = Session::new();
+        s.first_turn = Some(FirstTurn::Running);
+        s
+    }
+
+    /// §2: `complete` is written ONLY by the engine's own workflow end.
+    #[test]
+    fn complete_is_written_only_by_the_workflow_end() {
+        let mut s = running();
+        s.handle_workflow_message(TuiMessage::WorkflowCompleted);
+        assert_eq!(s.first_turn, Some(FirstTurn::Complete));
+    }
+
+    /// §2: the engine's own error / cancel ends write `failed` with the reason.
+    #[test]
+    fn error_and_cancel_write_failed_with_their_reasons() {
+        let mut s = running();
+        s.handle_workflow_message(TuiMessage::WorkflowError("502 Bad Gateway".into()));
+        assert_eq!(
+            s.first_turn,
+            Some(FirstTurn::Failed { reason: "502 Bad Gateway".into() })
+        );
+        let mut s = running();
+        s.handle_workflow_message(TuiMessage::WorkflowCancelled);
+        assert_eq!(
+            s.first_turn,
+            Some(FirstTurn::Failed { reason: "cancelled".into() })
+        );
+    }
+
+    /// §2/ADD570: a turn already settled (the prep deadline's `failed`, or a
+    /// sync session with no state) is never overwritten by a late end signal;
+    /// `Pending` is the prep's, not the end's.
+    #[test]
+    fn a_settled_turn_is_never_overwritten_by_a_late_end() {
+        let mut s = running();
+        s.first_turn = Some(FirstTurn::Failed { reason: "prep timeout".into() });
+        s.handle_workflow_message(TuiMessage::WorkflowCompleted);
+        assert_eq!(
+            s.first_turn,
+            Some(FirstTurn::Failed { reason: "prep timeout".into() }),
+            "the deadline's verdict stands"
+        );
+
+        let (mut s, _rx) = Session::new();
+        s.handle_workflow_message(TuiMessage::WorkflowCompleted);
+        assert_eq!(s.first_turn, None, "a sync session stays stateless");
+
+        let (mut s, _rx) = Session::new();
+        s.first_turn = Some(FirstTurn::Pending);
+        s.handle_workflow_message(TuiMessage::WorkflowError("late".into()));
+        assert_eq!(s.first_turn, Some(FirstTurn::Pending), "pending is the prep's to move");
+    }
+
+    /// §2: the in-flight marker names the restart kill on the resume path,
+    /// is consumed once, and the engine's own end clears it.
+    #[test]
+    fn the_marker_names_the_restart_kill_and_the_end_clears_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "rk-first-turn-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let marker_dir = dir.join("first-turn-running");
+        std::fs::create_dir_all(&marker_dir).unwrap();
+        let marker = marker_dir.join("chain-rk");
+
+        let (mut s, _rx) = Session::new();
+        s.home_dir = Some(dir.clone());
+        s.session_id = Some("chain-rk".into());
+        assert!(!s.mark_first_turn_killed_by_restart(), "no marker → nothing to name");
+        assert_eq!(s.first_turn, None);
+
+        // The engine died with the turn Running: the marker survived it.
+        std::fs::write(&marker, b"running\n").unwrap();
+        assert!(s.mark_first_turn_killed_by_restart());
+        assert_eq!(
+            s.first_turn,
+            Some(FirstTurn::Failed { reason: "engine restart".into() })
+        );
+        assert!(!marker.exists(), "consumed on the restore");
+        assert!(!s.mark_first_turn_killed_by_restart(), "named once, never twice");
+
+        // The engine's own end clears the marker: no false restart kill later.
+        let mut s = running();
+        s.home_dir = Some(dir.clone());
+        s.session_id = Some("chain-rk".into());
+        std::fs::write(&marker, b"running\n").unwrap();
+        s.handle_workflow_message(TuiMessage::WorkflowCompleted);
+        assert!(!marker.exists(), "the end clears the in-flight marker");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

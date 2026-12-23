@@ -60,6 +60,62 @@ pub enum WorkflowState {
     Cancelling,
 }
 
+/// RULING K / ADD569-570 (the async arm contract §2): the FIRST turn of a
+/// session as a first-class ENGINE-SET state.
+///
+/// `None` on a session = no async arm ever recorded it (the sync path and
+/// every pre-contract session stay byte-unchanged). Once an async arm has
+/// been accepted (202), the engine — and only the engine — moves the state:
+///
+/// - [`FirstTurn::Pending`]   — accepted, the prep (mint → semaphore →
+///   loader → spawn) has not reached the spawn yet;
+/// - [`FirstTurn::Running`]   — `execute_command` spawned the workflow;
+/// - [`FirstTurn::Complete`]  — written ONLY by the engine's own workflow
+///   end (`WorkflowCompleted`): a zombie (turn dead, state complete) is
+///   impossible by construction;
+/// - [`FirstTurn::Failed`]    — the engine's own workflow end (error /
+///   cancel), the engine-owned prep deadline (ADD570: "prep timeout"), or
+///   the resume path finding an in-flight marker after an engine restart
+///   ("engine restart").
+///
+/// Consumers read the state on the live listing (`SessionListItem`) and the
+/// snapshot; nothing outside the engine writes it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirstTurn {
+    Pending,
+    Running,
+    Complete,
+    Failed { reason: String },
+}
+
+impl FirstTurn {
+    /// The wire form (`first_turn` on the listing / snapshot).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FirstTurn::Pending => "pending",
+            FirstTurn::Running => "running",
+            FirstTurn::Complete => "complete",
+            FirstTurn::Failed { .. } => "failed",
+        }
+    }
+
+    /// The failure reason, when the state is `Failed`.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            FirstTurn::Failed { reason } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The ack-is-never-the-signal class: a turn that has NEITHER completed
+    /// NOR failed — the reconciler waits and never re-arms (the session is
+    /// live, so "0 live sessions" is false).
+    pub fn in_flight(&self) -> bool {
+        matches!(self, FirstTurn::Pending | FirstTurn::Running)
+    }
+}
+
 /// Information about a single MCP server.
 #[derive(Debug, Clone)]
 pub struct McpServerInfo {

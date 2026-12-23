@@ -49,6 +49,13 @@ pub struct SessionResponse {
     /// new consoles render a "compacting…" banner that survives a refresh
     /// (the tombstone-disclosure pattern, pairing-safe both directions).
     pub compaction: abk::resume::CompactionStatus,
+    /// RULING K / ADD569-570 (the async arm contract §2): the first turn's
+    /// engine-set state on the snapshot (same wire as the live listing);
+    /// absent when no async arm ever recorded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_turn_reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -81,6 +88,14 @@ pub struct CommandRequest {
     /// [`validate_attachments`] before execution.
     #[serde(default)]
     pub attachments: Vec<AttachmentInput>,
+    /// RULING K / ADD569-570 (the async arm contract §1): `"async"` opts the
+    /// request into the 202 path — ACCEPTED after the cheap validations,
+    /// BEFORE the prep (mint / semaphore / loader / spawn), with the first
+    /// turn's fate published as `first_turn` on the listing. Any other value
+    /// or absent = the sync default (byte-unchanged; an engine without the
+    /// contract ignores the field and answers 200 — the compat fallback).
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// One attachment on a [`CommandRequest`] (multimodal input).
@@ -245,9 +260,18 @@ pub fn validate_attachments(inputs: &[AttachmentInput]) -> Result<ValidatedAttac
     Ok(out)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct CommandResponse {
     pub accepted: bool,
+    /// The async arm contract (RULING K §1): on the 202 path the accepted
+    /// session's live registry key — the client's handle for the R4 read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The async arm contract (RULING K §1): the accepted first turn's state
+    /// at ack time — always `"pending"` (the ack is NEVER the signal; the
+    /// listing carries the engine-set state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_turn: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -572,6 +596,11 @@ fn session_to_response(session: &trustee_core::session::Session) -> SessionRespo
             .lock()
             .map(|s| s.clone())
             .unwrap_or_default(),
+        first_turn: session.first_turn.as_ref().map(|ft| ft.as_str().to_string()),
+        first_turn_reason: session
+            .first_turn
+            .as_ref()
+            .and_then(|ft| ft.reason().map(str::to_string)),
     }
 }
 
@@ -1322,7 +1351,7 @@ pub async fn post_command_session(
             .await
             .map_err(|s| (s, "Unauthorized".to_string()))?;
 
-    let (_live_key, session_arc, ws_tx) = state
+    let (live_key, session_arc, ws_tx) = state
         .get_or_restore_session_by_any_id(&user_key, &session_id)
         .await
         .ok_or_else(|| {
@@ -1343,19 +1372,35 @@ pub async fn post_command_session(
         user_sessions.token_store.clone()
     };
 
-    execute_command_inner(
+    let outcome = execute_command_inner(
         &state,
         &headers,
         &session_arc,
         &ws_tx,
         &token_store,
         &user_key,
+        live_key.clone(),
         req,
     )
     .await?;
 
-    let resp = Json(CommandResponse { accepted: true });
-    Ok(with_rolling_cookie(resp.into_response(), cookie))
+    // RULING K / ADD569-570 §1: the async arm answers 202 ACCEPTED — the
+    // session id is the handle, `first_turn: pending` the honest state; the
+    // ack is NEVER the signal (the engine writes the turn's fate on the
+    // listing). The sync default answers 200 exactly as before.
+    let resp = match outcome {
+        CommandOutcome::Accepted => Json(CommandResponse { accepted: true, ..Default::default() }),
+        CommandOutcome::AcceptedAsync => Json(CommandResponse {
+            accepted: true,
+            session_id: Some(live_key),
+            first_turn: Some(trustee_core::types::FirstTurn::Pending.as_str().to_string()),
+        }),
+    };
+    let status = match resp.0.first_turn.as_deref() {
+        Some(_) => StatusCode::ACCEPTED,
+        None => StatusCode::OK,
+    };
+    Ok(with_rolling_cookie((status, resp).into_response(), cookie))
 }
 
 /// POST /api/v1/sessions/{id}/cancel — cancel workflow on a specific session.
@@ -1398,7 +1443,7 @@ pub async fn post_cancel_session(
         let _ = ws_tx.send(state_msg.to_string());
     }
 
-    let resp = Json(CommandResponse { accepted: true });
+    let resp = Json(CommandResponse { accepted: true, ..Default::default() });
     Ok(with_rolling_cookie(resp.into_response(), cookie))
 }
 
@@ -1434,7 +1479,7 @@ pub async fn post_handoff_session(
     let mut session = session_arc.lock().await;
     session.request_handoff(String::new());
 
-    let resp = Json(CommandResponse { accepted: true });
+    let resp = Json(CommandResponse { accepted: true, ..Default::default() });
     Ok(with_rolling_cookie(resp.into_response(), cookie))
 }
 
@@ -1570,11 +1615,37 @@ pub async fn serve_static(Path(file): Path<String>) -> Response {
 // Command execution helper (shared between legacy and session-scoped routes)
 // ---------------------------------------------------------------------------
 
+/// RULING K / ADD569-570 (the async arm contract): how a command was taken.
+#[derive(Debug, PartialEq, Eq)]
+enum CommandOutcome {
+    /// The sync default — the handler awaited the prep AND the spawn, 200.
+    Accepted,
+    /// The opt-in async arm — 202 after the cheap validations; the prep runs
+    /// off the request path and the first turn's fate is read on the listing.
+    AcceptedAsync,
+}
+
+/// The `mode` value that opts a command into the 202 path (§1).
+const ASYNC_MODE: &str = "async";
+/// ADD570 — the prep deadline's failure reason, verbatim on the wire.
+const PREP_TIMEOUT_REASON: &str = "prep timeout";
+
 /// Execute a command on a session. Shared between `post_command` (legacy)
 /// and `post_command_session` (session-scoped).
 ///
 /// Handles token injection, workflow state check, session_id/resume_info
 /// setup, concurrency permit, and execution trigger.
+///
+/// RULING K / ADD569-570 (the async arm contract, ratified 2026-12-23):
+/// `mode: "async"` opts the request into the 202 path. The cheap
+/// validations (attachments, Idle, the pending-turn double-start guard,
+/// resume_info, model) run exactly as on the sync path — then the session
+/// is stamped `first_turn = Pending` with its inputs, the lock is RELEASED,
+/// and the prep (mint → semaphore → loader → spawn) runs off the request
+/// path under the engine-owned deadline (ADD570, [`spawn_async_prep`]).
+/// §4d: on this path the session lock is never held across the permit
+/// wait. The sync default below is byte-unchanged (the lock stays held
+/// through the spawn, as it always was).
 #[allow(clippy::too_many_arguments)]
 async fn execute_command_inner(
     state: &ServerState,
@@ -1583,28 +1654,45 @@ async fn execute_command_inner(
     ws_tx: &broadcast::Sender<String>,
     token_store: &Arc<pep::MemoryTokenStore>,
     user_key: &str,
+    live_key: String,
     req: CommandRequest,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<CommandOutcome, (StatusCode, String)> {
     // Multimodal: validate attachments FIRST — a malformed or oversized
     // payload must fail with 400 before any session state is touched.
     let attachments =
         validate_attachments(&req.attachments).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
+    // §1: the mode is OPT-IN per request; anything else is the sync default.
+    let async_mode = req.mode.as_deref() == Some(ASYNC_MODE);
+
     let agent_name = {
         let session = session_arc.lock().await;
         session.agent_name.clone()
     };
-    inject_session_token(&state.auth, headers, &agent_name, token_store).await;
+    // The pep mint is PREP (the W321 180 s lived here, before the spawn):
+    // on the async path it moves behind the 202 (spawned); the sync path
+    // keeps it exactly where it was.
+    if !async_mode {
+        inject_session_token(&state.auth, headers, &agent_name, token_store).await;
+    }
 
-    {
-        let mut session = session_arc.lock().await;
+    let mut session = session_arc.lock().await;
 
-        if session.workflow_state != trustee_core::types::WorkflowState::Idle {
-            return Err((
-                StatusCode::CONFLICT,
-                "Workflow is running or cancelling".to_string(),
-            ));
-        }
+    if session.workflow_state != trustee_core::types::WorkflowState::Idle {
+        return Err((
+            StatusCode::CONFLICT,
+            "Workflow is running or cancelling".to_string(),
+        ));
+    }
+    // §3/§4: a PENDING first turn is BUSY — the double-start guard is
+    // structural on the engine too: a second command inside the prep window
+    // is a CONFLICT, never a second spawn into the same session.
+    if session.first_turn == Some(trustee_core::types::FirstTurn::Pending) {
+        return Err((
+            StatusCode::CONFLICT,
+            "First turn pending (async arm in prep) — one turn at a time".to_string(),
+        ));
+    }
 
         // Handle session_id / resume_info (same as original post_command)
         if let Some(ref client_session_id) = req.session_id {
@@ -1691,6 +1779,32 @@ async fn execute_command_inner(
         // Set model override for this command (consumed by execute_command).
         session.model = validated.filter(|s| !s.is_empty());
 
+        // ---- RULING K §1: the async arm — 202 BEFORE the prep ------------
+        // Stamp the accepted turn (Pending + its inputs), RELEASE the lock
+        // (§4d), and hand the prep to the engine's own task. Nothing below
+        // the 202 is on the request path any more.
+        if async_mode {
+            session.input = req.command.clone();
+            session.input_images = attachments.images;
+            session.input_text_files = attachments.text_files;
+            session.first_turn = Some(trustee_core::types::FirstTurn::Pending);
+            drop(session);
+            spawn_async_prep(
+                state.clone(),
+                headers.clone(),
+                session_arc.clone(),
+                ws_tx.clone(),
+                token_store.clone(),
+                user_key.to_string(),
+                live_key.clone(),
+                agent_name,
+                req.command,
+                state.prep_timeout,
+            );
+            return Ok(CommandOutcome::AcceptedAsync);
+        }
+
+        // ---- the sync default (byte-unchanged): the lock stays held -------
         let permit = state
             .workflow_semaphore
             .clone()
@@ -1741,12 +1855,180 @@ async fn execute_command_inner(
             "line": format!("> {}", command),
         });
         let _ = ws_tx.send(echo.to_string());
-    }
+        drop(session);
 
     let state_msg = serde_json::json!({"type": "StateChanged", "state": "Running"});
     let _ = ws_tx.send(state_msg.to_string());
 
-    Ok(())
+    Ok(CommandOutcome::Accepted)
+}
+
+/// RULING K §1/§4d + ADD570 — the async arm's PREP, off the request path.
+///
+/// Two engine tasks, one state, arbitrated by the session lock:
+///
+/// - THE PREP: mint → semaphore permit → MCP loader → (lock) → spawn. The
+///   lock is taken ONLY after every await (§4d: never across the permit
+///   wait — a saturated semaphore must not block the session's DELETE or
+///   any other request). Before spawning it re-checks `first_turn ==
+///   Pending`; anything else means the deadline fired (or the turn already
+///   settled) while it waited — it stands down, the permit drops, nothing
+///   spawns. `execute_command` moves Pending → Running (trustee-core).
+/// - THE DEADLINE (ADD570): if the prep has not reached `Running` within
+///   `prep_timeout`, the engine writes `first_turn = Failed { "prep
+///   timeout" }`, clears the pending inputs and abandons the prep — "slow"
+///   is bounded, "forever" is a failure by any reading. The shell is left
+///   Idle for the reconciler's §3 FAILED leg (the single destroyer — the
+///   same owner as the sync path's best-effort void cleanup); the zombie
+///   property holds (Failed/Complete are written only by the engine).
+///
+/// The prep timing lines are the ones the W324 grounds found missing: the
+/// engine log was request-silent for /command, so a 180 s arm left no
+/// per-request trace of WHERE the time went.
+#[allow(clippy::too_many_arguments)]
+fn spawn_async_prep(
+    state: ServerState,
+    headers: axum::http::HeaderMap,
+    session_arc: std::sync::Arc<tokio::sync::Mutex<trustee_core::session::Session>>,
+    ws_tx: broadcast::Sender<String>,
+    token_store: Arc<pep::MemoryTokenStore>,
+    user_key: String,
+    live_key: String,
+    agent_name: String,
+    command: String,
+    prep_timeout: std::time::Duration,
+) {
+    use trustee_core::types::FirstTurn;
+
+    // THE ENGINE-OWNED PREP DEADLINE (ADD570).
+    {
+        let session_arc = session_arc.clone();
+        let ws_tx = ws_tx.clone();
+        let live_key = live_key.clone();
+        let agent_name = agent_name.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(prep_timeout).await;
+            let mut s = session_arc.lock().await;
+            if s.first_turn != Some(FirstTurn::Pending) {
+                // The prep won (Running) or the turn already settled —
+                // the deadline has nothing to say.
+                return;
+            }
+            s.first_turn = Some(FirstTurn::Failed {
+                reason: PREP_TIMEOUT_REASON.to_string(),
+            });
+            s.input.clear();
+            s.input_images.clear();
+            s.input_text_files.clear();
+            drop(s);
+            tracing::warn!(
+                "async arm: session {live_key} (agent {agent_name}) — PREP TIMEOUT after {}s: the prep (mint → semaphore → loader → spawn) never reached running — first_turn=failed, reason \"{PREP_TIMEOUT_REASON}\"; prep abandoned, the Idle shell is left for the reconciler's §3 FAILED leg (ADD570)",
+                prep_timeout.as_secs()
+            );
+            let _ = ws_tx.send(
+                serde_json::json!({
+                    "type": "FirstTurn",
+                    "state": "failed",
+                    "reason": PREP_TIMEOUT_REASON,
+                })
+                .to_string(),
+            );
+        });
+    }
+
+    // THE PREP.
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let el = |t: std::time::Instant| t.elapsed().as_millis();
+        let fail = |reason: String| {
+            let session_arc = session_arc.clone();
+            let ws_tx = ws_tx.clone();
+            let live_key = live_key.clone();
+            let agent_name = agent_name.clone();
+            async move {
+                let mut s = session_arc.lock().await;
+                if s.first_turn != Some(FirstTurn::Pending) {
+                    return;
+                }
+                s.first_turn = Some(FirstTurn::Failed { reason: reason.clone() });
+                s.input.clear();
+                s.input_images.clear();
+                s.input_text_files.clear();
+                drop(s);
+                tracing::warn!(
+                    "async arm: session {live_key} (agent {agent_name}) — prep FAILED — first_turn=failed, reason \"{reason}\"; the Idle shell is left for the reconciler's §3 FAILED leg"
+                );
+                let _ = ws_tx.send(
+                    serde_json::json!({ "type": "FirstTurn", "state": "failed", "reason": reason })
+                        .to_string(),
+                );
+            }
+        };
+
+        inject_session_token(&state.auth, &headers, &agent_name, &token_store).await;
+        let t_mint = std::time::Instant::now();
+        tracing::info!(
+            "async arm prep: session {live_key} (agent {agent_name}) — mint done {}ms",
+            el(t_mint)
+        );
+
+        let permit = match state.workflow_semaphore.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                fail("semaphore closed".to_string()).await;
+                return;
+            }
+        };
+        let t_permit = std::time::Instant::now();
+        tracing::info!(
+            "async arm prep: session {live_key} — permit acquired +{}ms (queue {})",
+            t_permit.duration_since(t_mint).as_millis(),
+            state.workflow_semaphore.available_permits()
+        );
+
+        let mcp_loader = match state.get_or_build_mcp_loader(&user_key, &token_store).await {
+            Ok(l) => l,
+            Err(e) => {
+                drop(permit);
+                fail(format!("mcp loader unavailable: {e}")).await;
+                return;
+            }
+        };
+        tracing::info!(
+            "async arm prep: session {live_key} — loader ready +{}ms",
+            std::time::Instant::now().duration_since(t_permit).as_millis()
+        );
+
+        // §4d: the lock is taken HERE, after every await.
+        let mut session = session_arc.lock().await;
+        if session.first_turn != Some(FirstTurn::Pending) {
+            // The deadline fired while the prep waited: stand down — the
+            // permit drops here, nothing spawns, no zombie.
+            tracing::info!(
+                "async arm prep: session {live_key} — STOOD DOWN (first_turn no longer pending while the prep waited); nothing spawned"
+            );
+            return;
+        }
+        session.mcp_loader = mcp_loader;
+        session.token_store = Some(token_store);
+        session.workflow_permit = Some(permit);
+        // Pending → Running happens INSIDE execute_command (trustee-core,
+        // with the in-flight marker).
+        session.execute_command();
+        let echo = serde_json::json!({
+            "type": "OutputLine",
+            "line": format!("> {}", command),
+        });
+        let _ = ws_tx.send(echo.to_string());
+        drop(session);
+        let _ = ws_tx.send(
+            serde_json::json!({"type": "StateChanged", "state": "Running"}).to_string(),
+        );
+        tracing::info!(
+            "async arm prep: session {live_key} (agent {agent_name}) — SPAWNED, first_turn=running, prep total {}ms",
+            started.elapsed().as_millis()
+        );
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2317,6 +2599,7 @@ mod model_override_tests {
             identity: None,
             model: Some("gpt-4o-mini".to_string()),
             attachments: vec![],
+            mode: None,
         };
         let result = execute_command_inner(
             &state,
@@ -2325,6 +2608,7 @@ mod model_override_tests {
             &ws_tx,
             &token_store,
             &user.key,
+            sid.clone(),
             req,
         )
         .await;
@@ -2357,6 +2641,7 @@ mod model_override_tests {
             identity: None,
             model: None,
             attachments: vec![],
+            mode: None,
         };
         let result = execute_command_inner(
             &state,
@@ -2365,6 +2650,7 @@ mod model_override_tests {
             &ws_tx,
             &token_store,
             &user.key,
+            sid.clone(),
             req,
         )
         .await;
@@ -2375,5 +2661,173 @@ mod model_override_tests {
             "honest message: {body}"
         );
         assert!(body.contains("[llm.provider].model"), "names the key: {body}");
+    }
+
+    // -----------------------------------------------------------------------
+    // RULING K / ADD569-570 — the async arm contract at the engine
+    // -----------------------------------------------------------------------
+
+    use trustee_core::types::FirstTurn;
+
+    fn rk_req(sid: &str, mode: Option<&str>) -> CommandRequest {
+        CommandRequest {
+            command: "standing start ritual".to_string(),
+            session_id: Some(sid.to_string()),
+            identity: None,
+            model: None,
+            attachments: vec![],
+            mode: mode.map(str::to_string),
+        }
+    }
+
+    async fn rk_command(
+        state: &ServerState,
+        user: &TempUser,
+        sid: &str,
+        mode: Option<&str>,
+    ) -> Result<CommandOutcome, (StatusCode, String)> {
+        let (session_arc, _ws) = state.get_session(&user.key, sid).await.unwrap();
+        let (ws_tx, _rx) = tokio::sync::broadcast::channel::<String>(64);
+        let token_store = Arc::new(pep::MemoryTokenStore::new());
+        execute_command_inner(
+            state,
+            &axum::http::HeaderMap::new(),
+            &session_arc,
+            &ws_tx,
+            &token_store,
+            &user.key,
+            sid.to_string(),
+            rk_req(sid, mode),
+        )
+        .await
+    }
+
+    async fn rk_state(state: &ServerState, user: &TempUser, sid: &str) -> (Option<FirstTurn>, trustee_core::types::WorkflowState, String) {
+        let (session_arc, _) = state.get_session(&user.key, sid).await.unwrap();
+        let s = session_arc.lock().await;
+        (s.first_turn.clone(), s.workflow_state, s.input.clone())
+    }
+
+    async fn rk_item(state: &ServerState, user: &TempUser, sid: &str) -> crate::state::SessionListItem {
+        state
+            .list_sessions(&user.key)
+            .await
+            .into_iter()
+            .find(|i| i.session_id == sid)
+            .expect("the session is on the live listing")
+    }
+
+    /// §1 (fixture a, compressed): `mode: "async"` answers AcceptedAsync with
+    /// the turn PENDING — the 202 precedes the prep — and the ENGINE then
+    /// moves it (Running at the spawn; the end settles it). The ack is never
+    /// the signal: the listing carries the engine-set state.
+    #[tokio::test]
+    async fn ruling_k_async_arm_is_accepted_before_the_prep_and_the_engine_runs_the_turn() {
+        let state = fresh_state_with_config();
+        let user = TempUser::new("rk-202");
+        let sid = state.create_session(&user.key, None, None).await.expect("create session");
+
+        let out = rk_command(&state, &user, &sid, Some("async")).await.expect("accepted");
+        assert_eq!(out, CommandOutcome::AcceptedAsync);
+
+        let (ft, ws, input) = rk_state(&state, &user, &sid).await;
+        if ft == Some(FirstTurn::Pending) {
+            // The ack-time state: pending, Idle (nothing spawned yet), inputs stamped.
+            assert_eq!(ws, trustee_core::types::WorkflowState::Idle);
+            assert!(input.contains("standing start"), "the inputs ride the session: {input:?}");
+        }
+
+        // The prep (mint → permit → loader) is fast here; the spawn moves Pending → Running.
+        let mut ft = ft;
+        for _ in 0..200 {
+            ft = rk_state(&state, &user, &sid).await.0;
+            if !matches!(ft, Some(FirstTurn::Pending) | None) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            matches!(ft, Some(FirstTurn::Running) | Some(FirstTurn::Failed { .. })),
+            "the engine spawned the turn (or its own end settled it): {ft:?}"
+        );
+        let item = rk_item(&state, &user, &sid).await;
+        assert_eq!(item.first_turn.as_deref(), ft.as_ref().map(|f| f.as_str()), "the listing is the signal");
+        assert_eq!(item.first_turn_reason.as_deref(), ft.as_ref().and_then(|f| f.reason()));
+    }
+
+    /// ADD570 (fixture b′, the engine leg): a prep that never reaches `running`
+    /// inside the deadline is a FAILURE by the engine's own hand —
+    /// `first_turn = failed "prep timeout"`, inputs cleared, the Idle shell
+    /// left for the reconciler's §3 leg; the late prep STANDS DOWN and
+    /// releases its permit (no zombie, no second spawn).
+    #[tokio::test]
+    async fn ruling_k_prep_deadline_writes_failed_and_the_late_prep_stands_down() {
+        let state = fresh_state_with_config()
+            .with_max_concurrent_workflows(0) // the saturated 8-permit class: the prep waits forever
+            .with_prep_timeout_for_test(std::time::Duration::from_millis(80));
+        let user = TempUser::new("rk-bprime");
+        let sid = state.create_session(&user.key, None, None).await.expect("create session");
+
+        let out = rk_command(&state, &user, &sid, Some("async")).await.expect("accepted");
+        assert_eq!(out, CommandOutcome::AcceptedAsync);
+        let (ft, ws, input) = rk_state(&state, &user, &sid).await;
+        assert_eq!(ft, Some(FirstTurn::Pending), "blocked on the permit → pending");
+        assert_eq!(ws, trustee_core::types::WorkflowState::Idle);
+        assert!(!input.is_empty());
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (ft, ws, input) = rk_state(&state, &user, &sid).await;
+        assert_eq!(ft, Some(FirstTurn::Failed { reason: "prep timeout".into() }));
+        assert_eq!(ws, trustee_core::types::WorkflowState::Idle);
+        assert!(input.is_empty(), "the pending inputs are cleared with the prep");
+
+        let item = rk_item(&state, &user, &sid).await;
+        assert_eq!(item.first_turn.as_deref(), Some("failed"));
+        assert_eq!(item.first_turn_reason.as_deref(), Some("prep timeout"));
+        assert_eq!(item.workflow_state, "Idle");
+
+        // The permit frees LATER: the waiting prep must not spawn into the settled session.
+        state.workflow_semaphore.add_permits(1);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let (ft, ws, _) = rk_state(&state, &user, &sid).await;
+        assert_eq!(ws, trustee_core::types::WorkflowState::Idle, "nothing spawned");
+        assert_eq!(ft, Some(FirstTurn::Failed { reason: "prep timeout".into() }), "the verdict stands");
+        assert_eq!(state.workflow_semaphore.available_permits(), 1, "the stood-down prep released its permit");
+        assert_eq!(state.list_sessions(&user.key).await.len(), 1, "the shell stays for the §3 leg — the engine never destroys it");
+    }
+
+    /// §3/§4 (fixture b, the engine leg): inside the prep window the session
+    /// is BUSY — a second async command AND a sync command are both 409; one
+    /// turn at a time is structural, never a second spawn.
+    #[tokio::test]
+    async fn ruling_k_double_start_is_a_structural_409_inside_the_prep_window() {
+        let state = fresh_state_with_config().with_max_concurrent_workflows(0);
+        let user = TempUser::new("rk-dbl");
+        let sid = state.create_session(&user.key, None, None).await.expect("create session");
+        assert_eq!(rk_command(&state, &user, &sid, Some("async")).await.unwrap(), CommandOutcome::AcceptedAsync);
+        assert_eq!(rk_state(&state, &user, &sid).await.0, Some(FirstTurn::Pending));
+
+        let (status, body) = rk_command(&state, &user, &sid, Some("async")).await.expect_err("second async");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.contains("First turn pending"), "{body}");
+        let (status, _) = rk_command(&state, &user, &sid, None).await.expect_err("sync into a pending turn");
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    /// §5 (compat): the sync default is byte-unchanged — Accepted, the spawn
+    /// under the lock as before, and NO first_turn state recorded.
+    #[tokio::test]
+    async fn ruling_k_sync_default_records_no_first_turn_state() {
+        let state = fresh_state_with_config();
+        let user = TempUser::new("rk-sync");
+        let sid = state.create_session(&user.key, None, None).await.expect("create session");
+        let out = rk_command(&state, &user, &sid, None).await.expect("sync accepted");
+        assert_eq!(out, CommandOutcome::Accepted);
+        let (ft, ws, _) = rk_state(&state, &user, &sid).await;
+        assert_eq!(ft, None, "the sync path never stamps first_turn");
+        assert_eq!(ws, trustee_core::types::WorkflowState::Running, "spawned synchronously, as before");
+        let item = rk_item(&state, &user, &sid).await;
+        assert_eq!(item.first_turn, None);
+        assert_eq!(item.first_turn_reason, None);
     }
 }
