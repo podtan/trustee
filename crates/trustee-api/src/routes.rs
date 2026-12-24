@@ -1904,6 +1904,18 @@ fn spawn_async_prep(
 ) {
     use trustee_core::types::FirstTurn;
 
+    // 0.23.28 THE ASYNC-ARM KEY PIN (nghr 0f3b29ca, Blocker): tokio task-locals
+    // do NOT cross `tokio::spawn`. The xagent dispatch pins the binding's key in
+    // USER_KEY_OVERRIDE around the REQUEST path only (xagent.rs
+    // in_dispatch_scope_tracked) — the prep task below is spawned from inside
+    // that scope but runs OUTSIDE it, so `get_or_build_mcp_loader`'s
+    // `effective_user_key` fell back to the RAW caller key (the token's SPN): a
+    // key with no materialized config → the GLOBAL default loader
+    // (browsermcp-only in the field, every async-arm session's first turn).
+    // Capture-before-spawn: resolve the effective key HERE, where the
+    // task-local lives, and move the RESOLVED key into the task.
+    let user_key = crate::state::effective_user_key(&user_key);
+
     // THE ENGINE-OWNED PREP DEADLINE (ADD570).
     {
         let session_arc = session_arc.clone();
@@ -2761,6 +2773,121 @@ mod model_override_tests {
         let item = rk_item(&state, &user, &sid).await;
         assert_eq!(item.first_turn.as_deref(), ft.as_ref().map(|f| f.as_str()), "the listing is the signal");
         assert_eq!(item.first_turn_reason.as_deref(), ft.as_ref().and_then(|f| f.reason()));
+    }
+
+    /// 0.23.28 THE ASYNC-ARM KEY PIN (nghr 0f3b29ca, Blocker — owner-found):
+    /// the class, not the instance. The dispatch pins the binding's key in the
+    /// USER_KEY_OVERRIDE task-local around the REQUEST path; `tokio::spawn`
+    /// starts its task with an EMPTY task-local scope, so a prep that resolved
+    /// the key INSIDE the task built the loader for the RAW caller key (the
+    /// token's SPN) — a key with no materialized config → the GLOBAL default
+    /// (browsermcp-only, 9 tools: every async-arm session's first turn in the
+    /// field). The fix resolves the effective key BEFORE the spawn
+    /// (capture-before-spawn, [`spawn_async_prep`]). Here the session belongs
+    /// to the PINNED key, the command arrives under the RAW key inside the
+    /// dispatch scope, and the GLOBAL default and the pinned overlay name
+    /// DIFFERENT servers: the prep must build for the PINNED key with the
+    /// USER's toolset, and the RAW key must never own an entry.
+    #[tokio::test]
+    async fn ruling_k_async_prep_builds_the_loader_for_the_dispatch_pinned_key() {
+        // The GLOBAL default names one server; the pinned overlay names another.
+        let mut state = fresh_state_with_config();
+        state.config_toml = Some(format!(
+            "{CONFIG_TOML}\n[mcp]\nenabled = true\n\n[[mcp.servers]]\nname = \"browsermcp\"\nurl = \"http://127.0.0.1:9/sse\"\n"
+        ));
+        let pinned = TempUser::new("rk-pinned");
+        let pinned_home = dirs::home_dir()
+            .expect("HOME available in test env")
+            .join(".trustee")
+            .join("users")
+            .join(trustee_core::user_hash(&pinned.key));
+        std::fs::create_dir_all(pinned_home.join("config")).expect("create the pinned config dir");
+        std::fs::write(
+            pinned_home.join("config").join("trustee.toml"),
+            "[mcp]\nenabled = true\n\n[[mcp.servers]]\nname = \"fleet\"\nurl = \"http://127.0.0.1:9/other\"\n",
+        )
+        .expect("write the pinned overlay");
+        let raw = TempUser::new("rk-raw");
+        let sid = state
+            .create_session(&pinned.key, None, None)
+            .await
+            .expect("create session");
+        let (session_arc, _ws) = state.get_session(&pinned.key, &sid).await.unwrap();
+        let (ws_tx, _rx) = tokio::sync::broadcast::channel::<String>(64);
+        let token_store = Arc::new(pep::MemoryTokenStore::new());
+
+        // THE MECHANISM, pinned (why this is not a tautology): the override is
+        // live on the request path and GONE inside a bare tokio::spawn.
+        let raw_key = raw.key.clone();
+        let pinned_key = pinned.key.clone();
+        let (on_path, in_spawn) = crate::state::in_dispatch_scope(&pinned_key, async {
+            let on_path = crate::state::effective_user_key(&raw_key);
+            let in_spawn = tokio::spawn(async move { crate::state::effective_user_key(&raw_key) })
+                .await
+                .expect("join");
+            (on_path, in_spawn)
+        })
+        .await;
+        assert_eq!(on_path, pinned_key, "the request path resolves to the binding's key");
+        assert_eq!(in_spawn, raw.key, "a bare spawn sees NO override — the defect's mechanism");
+
+        // The dispatch exactly as xagent.rs runs it: the scope pins the binding's
+        // key, the handler receives the RAW caller key, the session is the
+        // pinned key's. The async arm answers 202 and preps off the request path.
+        let out = crate::state::in_dispatch_scope(&pinned_key, async {
+            execute_command_inner(
+                &state,
+                &axum::http::HeaderMap::new(),
+                &session_arc,
+                &ws_tx,
+                &token_store,
+                &raw.key,
+                sid.clone(),
+                rk_req(&sid, Some("async")),
+            )
+            .await
+        })
+        .await
+        .expect("accepted");
+        assert_eq!(out, CommandOutcome::AcceptedAsync);
+
+        // The prep sets the loader BEFORE it spawns the turn (Pending → Running).
+        let mut ft = rk_state(&state, &pinned, &sid).await.0;
+        for _ in 0..200 {
+            if !matches!(ft, Some(FirstTurn::Pending) | None) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            ft = rk_state(&state, &pinned, &sid).await.0;
+        }
+        assert!(
+            matches!(ft, Some(FirstTurn::Running) | Some(FirstTurn::Failed { .. })),
+            "the prep completed and the engine spawned the turn: {ft:?}"
+        );
+
+        // THE CLASS ASSERTIONS: the PINNED key owns the loader, with the USER's
+        // toolset; the RAW caller key owns nothing.
+        let entry = state
+            .mcp_loaders
+            .get(&trustee_core::user_hash(&pinned.key))
+            .expect("the prep built the loader for the PINNED (binding) key, not the raw caller key");
+        let names: Vec<String> = entry
+            .loader
+            .as_ref()
+            .expect("a real loader (DOWN servers still build)")
+            .server_statuses
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["fleet".to_string()],
+            "the USER's toolset (the pinned overlay), never the global default's"
+        );
+        assert!(
+            state.mcp_loaders.get(&trustee_core::user_hash(&raw.key)).is_none(),
+            "the RAW caller key (no materialized config) must never own a loader entry"
+        );
     }
 
     /// ADD570 (fixture b′, the engine leg): a prep that never reaches `running`
