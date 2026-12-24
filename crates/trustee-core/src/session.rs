@@ -209,6 +209,18 @@ pub struct Session {
     /// None = use the config's default system template.
     pub identity: Option<String>,
 
+    /// THE LOADER-DOWN NOTICE (Rahnama ruling b08be309, CPO Ruling V
+    /// corroboration 352aaefb, 2026-12-24): set by the engine at the spawn
+    /// whenever the MCP loader bound with `(DOWN)` servers — a session is
+    /// born with a REDUCED tool surface and, before this field, was told
+    /// nothing (the fail-silent class; rahnama's s270 specimen). A STANDING
+    /// condition, not an event: the engine sets it on every command whose
+    /// loader has DOWN servers and clears it when none do; `execute_command`
+    /// prepends it to the system template beside the identity on every run
+    /// it is set, so the agent knows its own surface at birth and for as
+    /// long as the reduction persists. Engine-owned — never client-set.
+    pub surface_notice: Option<String>,
+
     /// Optional model override for the next command.
     /// When set, `[llm.providers.{model}]` from the config TOML is injected
     /// into `[llm.provider]` before creating the agent, switching the LLM
@@ -292,6 +304,7 @@ impl Session {
             home_dir: None,
             workflow_permit: None,
             identity: None,
+            surface_notice: None,
             model: None,
             first_turn: None,
             rotating_from_handoff: false,
@@ -721,6 +734,9 @@ impl Session {
 
         // Inject identity into the config clone if present.
         let config_toml = inject_identity(config_toml, &self.identity);
+        // Inject the loader-DOWN surface notice (a standing condition while
+        // the session's loader carries DOWN servers — see `surface_notice`).
+        let config_toml = inject_surface_notice(config_toml, &self.surface_notice);
 
         // Inject model override (select from [llm.providers.{model}]) if present.
         let model_override = self.model.take();
@@ -1038,6 +1054,10 @@ impl Session {
 
         // Inject identity into the config clone if present.
         let config_toml = inject_identity(config_toml, &self.identity);
+        // The loader-DOWN surface notice rides the briefing run too (the
+        // handoff's run uses the session's loader — a reduced surface is a
+        // stated condition for the successor identity as well).
+        let config_toml = inject_surface_notice(config_toml, &self.surface_notice);
 
         // Inject model override for handoff briefing (use same model as the session).
         let model_override = self.model.clone();
@@ -1174,10 +1194,27 @@ impl Default for Session {
 /// If `identity` is `None` or empty, returns the config unchanged.
 /// On parse/serialize failure, returns the config unchanged (best-effort).
 fn inject_identity(config_toml: String, identity: &Option<String>) -> String {
-    let Some(identity) = identity.as_ref().filter(|s| !s.is_empty()) else {
-        return config_toml;
-    };
+    match identity.as_ref().filter(|s| !s.is_empty()) {
+        Some(identity) => prepend_to_system_template(config_toml, identity),
+        None => config_toml,
+    }
+}
 
+/// THE LOADER-DOWN NOTICE (Rahnama ruling b08be309): the engine's plain-words
+/// notice naming the MCP servers that failed to bind, prepended to the system
+/// template beside the identity for every run it is set — the agent is told
+/// its own reduced surface instead of discovering it as missing verbs.
+fn inject_surface_notice(config_toml: String, notice: &Option<String>) -> String {
+    match notice.as_ref().filter(|s| !s.is_empty()) {
+        Some(notice) => prepend_to_system_template(config_toml, notice),
+        None => config_toml,
+    }
+}
+
+/// Prepend `text` to `[lifecycle].system_template` in the config clone
+/// (creating the section when absent) — the single home of the system-prefix
+/// mechanism shared by the identity and the surface notice.
+fn prepend_to_system_template(config_toml: String, text: &str) -> String {
     let Ok(mut table) = config_toml.parse::<toml::Value>() else {
         return config_toml;
     };
@@ -1189,14 +1226,14 @@ fn inject_identity(config_toml: String, identity: &Option<String>) -> String {
             .get("system_template")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let combined = format!("{}\n\n{}", identity, existing);
+        let combined = format!("{}\n\n{}", text, existing);
         lifecycle.insert("system_template".to_string(), toml::Value::String(combined));
     } else {
-        // No [lifecycle] section — create one with just the identity as template.
+        // No [lifecycle] section — create one with just the text as template.
         let mut ltable = toml::value::Table::new();
         ltable.insert(
             "system_template".to_string(),
-            toml::Value::String(identity.clone()),
+            toml::Value::String(text.to_string()),
         );
         if let Some(table) = table.as_table_mut() {
             table.insert("lifecycle".to_string(), toml::Value::Table(ltable));
@@ -1533,6 +1570,73 @@ danger_accept_invalid_certs = true
             Some(true),
             "TLS flag untouched in the providers table on literal override"
         );
+    }
+}
+
+/// THE LOADER-DOWN NOTICE (Rahnama ruling b08be309): the notice must reach
+/// the system template on every run it is set — beside the identity, ahead
+/// of the configured template — and must be a no-op when absent or empty.
+#[cfg(test)]
+mod surface_notice_tests {
+    use super::*;
+
+    const NOTICE: &str = "⚠ MCP surface reduced: fame failed to bind (DOWN).";
+
+    #[test]
+    fn notice_is_prepended_ahead_of_the_configured_template() {
+        let out = inject_surface_notice(
+            "[lifecycle]\nsystem_template = \"You are an operator.\"\n".to_string(),
+            &Some(NOTICE.to_string()),
+        );
+        let v = out.parse::<toml::Value>().unwrap();
+        let template = v["lifecycle"]["system_template"].as_str().unwrap();
+        assert!(template.starts_with(NOTICE), "notice leads: {template}");
+        assert!(template.contains("You are an operator."), "template kept");
+    }
+
+    #[test]
+    fn notice_and_identity_compose_notice_first_then_identity() {
+        // The execute_command order: identity injected, then the notice —
+        // so the notice (the newest, most urgent statement) LEADS the
+        // template, the identity follows, the configured base comes last.
+        let cfg = "[lifecycle]\nsystem_template = \"base\"\n".to_string();
+        let out = inject_identity(cfg, &Some("IDENTITY".to_string()));
+        let out = inject_surface_notice(out, &Some(NOTICE.to_string()));
+        let v = out.parse::<toml::Value>().unwrap();
+        let template = v["lifecycle"]["system_template"].as_str().unwrap();
+        let (i, n, b) = (
+            template.find("IDENTITY").unwrap(),
+            template.find(NOTICE).unwrap(),
+            template.find("base").unwrap(),
+        );
+        assert!(n < i && i < b, "notice → identity → base: {template}");
+    }
+
+    #[test]
+    fn notice_absent_or_empty_is_a_no_op() {
+        let cfg = "[lifecycle]\nsystem_template = \"base\"\n".to_string();
+        assert_eq!(inject_surface_notice(cfg.clone(), &None), cfg);
+        assert_eq!(
+            inject_surface_notice(cfg.clone(), &Some("".to_string())),
+            cfg
+        );
+    }
+
+    #[test]
+    fn notice_without_a_lifecycle_section_creates_it() {
+        let out = inject_surface_notice("[agent]\nname = \"x\"\n".to_string(), &Some(NOTICE.to_string()));
+        let v = out.parse::<toml::Value>().unwrap();
+        assert_eq!(
+            v["lifecycle"]["system_template"].as_str(),
+            Some(NOTICE)
+        );
+        assert_eq!(v["agent"]["name"].as_str(), Some("x"), "rest intact");
+    }
+
+    #[test]
+    fn a_new_session_carries_no_notice() {
+        let (s, _rx) = Session::new();
+        assert!(s.surface_notice.is_none(), "engine-owned, unset at birth");
     }
 }
 

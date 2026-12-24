@@ -213,6 +213,21 @@ async fn dispatch_context_inner(
 /// presents no credential and is single-shot; WS upgrades (the
 /// [`WebSocketUpgrade`] extractor is not clonable) rely on the proactive
 /// refresh plus the client's own reconnect.
+///
+/// RULING V (CPO 352aaefb, 2026-12-24 — the ADD496-bounded re-mint): the
+/// FLAVOR-B leg. A 403 on the inner call WITH the dead-token signal (the
+/// auth layer saw the IdP reject the inner Bearer — enrichment
+/// `retryable: false`) is the SAME class the 401 retry exists for, seen
+/// through the degraded-claims path: the token is dead, the principal is
+/// role-less, Cedar denies, and the 401 retry never fires because the inner
+/// call answered 403. Replace the Bearer ONCE (invalidate + re-exchange),
+/// retry the inner call ONCE, then surface as-is. Five bounds, as ruled:
+/// once · retryable:FALSE only (a retryable:true transport degradation
+/// never records the signal) · LOUD (an anchored, countable line per
+/// replacement, sub + stamp — the class stays measurable after it stops
+/// reaching thq's R4 summary) · never closes the IdP question · a re-mint
+/// that the IdP rejects on that arm REOPENS the contract (said loud). The
+/// two retries never compose: each path returns.
 async fn run_dispatch<F, Fut>(
     state: &ServerState,
     agent: &str,
@@ -224,14 +239,66 @@ where
     Fut: std::future::Future<Output = Result<Response, (StatusCode, String)>>,
 {
     let (inner, entry) = dispatch_context(state, agent, headers).await?;
-    let resp = crate::state::in_dispatch_scope(&entry.user_key, run(inner)).await?;
-    if resp.status() != StatusCode::UNAUTHORIZED || state.auth.is_none() {
+    run_dispatch_inner(state, agent, inner, entry, run, || {
+        dispatch_context_inner(state, agent, headers, true)
+    })
+    .await
+}
+
+/// The retry orchestration of [`run_dispatch`], with the re-exchange
+/// injected (`reexchange` = the force-refresh `dispatch_context_inner`) so
+/// the composition is unit-testable without an IdP: the dead-token leg
+/// first (RULING V — a 403 WITH the signal), then the 401 leg; each returns.
+async fn run_dispatch_inner<F, Fut, R, RF>(
+    state: &ServerState,
+    agent: &str,
+    inner: HeaderMap,
+    entry: ThqDispatchEntry,
+    run: F,
+    reexchange: R,
+) -> Result<Response, (StatusCode, String)>
+where
+    F: Fn(HeaderMap) -> Fut,
+    Fut: std::future::Future<Output = Result<Response, (StatusCode, String)>>,
+    R: Fn() -> RF,
+    RF: std::future::Future<Output = Result<(HeaderMap, ThqDispatchEntry), (StatusCode, String)>>,
+{
+    let dead = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let resp = crate::state::in_dispatch_scope_tracked(&entry.user_key, dead.clone(), run(inner)).await?;
+    if state.auth.is_none() {
+        return Ok(resp);
+    }
+    // RULING V: the dead inner Bearer — replace once, retry once.
+    if resp.status() == StatusCode::FORBIDDEN {
+        let declared = dead.lock().expect("dead-dispatch-token cell poisoned").take();
+        if let Some(sub) = declared {
+            tracing::warn!(
+                target: "thq",
+                "xagent dispatch re-mint: agent={agent} sub={sub} at={} — the inner Bearer was declared dead by the IdP (retryable=false); replacing it once and retrying once (RULING V)",
+                chrono::Utc::now().to_rfc3339()
+            );
+            let (inner2, entry2) = reexchange().await?;
+            let dead2 = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let resp2 = crate::state::in_dispatch_scope_tracked(&entry2.user_key, dead2.clone(), run(inner2)).await?;
+            if resp2.status() == StatusCode::FORBIDDEN {
+                if let Some(sub2) = dead2.lock().expect("dead-dispatch-token cell poisoned").take() {
+                    tracing::warn!(
+                        target: "thq",
+                        "xagent dispatch re-mint REJECTED: agent={agent} sub={sub2} at={} — the fresh Bearer was declared dead too; surfacing as-is (ADD496 flip condition: the re-mint itself failed on this arm — the contract reopens)",
+                        chrono::Utc::now().to_rfc3339()
+                    );
+                }
+            }
+            return Ok(resp2);
+        }
+    }
+    if resp.status() != StatusCode::UNAUTHORIZED {
         return Ok(resp);
     }
     tracing::warn!(
         "xagent dispatch: 401 on the inner call for agent '{agent}' — cached Bearer rejected mid-TTL; re-exchanging fresh and retrying once"
     );
-    let (inner2, entry2) = dispatch_context_inner(state, agent, headers, true).await?;
+    let (inner2, entry2) = reexchange().await?;
     crate::state::in_dispatch_scope(&entry2.user_key, run(inner2)).await
 }
 
@@ -945,5 +1012,168 @@ mod tests {
             !dbg.contains("auth-issuer.example.com"),
             "the auth issuer must NOT leak into the dispatch provider"
         );
+    }
+
+    // ── RULING V (CPO 352aaefb, 2026-12-24): the dead-inner-Bearer leg ──
+
+    type ScriptedFut = std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Response, (StatusCode, String)>>
+                + Send,
+        >,
+    >;
+
+    /// A shared `run` whose script is driven by the caller: each call
+    /// records the Bearer it was handed, optionally declares a dead token
+    /// (the auth layer's act, simulated at the cell — INSIDE the poll, where
+    /// the dispatch scope's task-local is live) and answers with the
+    /// scripted status.
+    fn scripted_run(
+        script: Vec<(Option<&'static str>, StatusCode)>,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        impl Fn(HeaderMap) -> ScriptedFut,
+    ) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_in = seen.clone();
+        let script = std::sync::Arc::new(std::sync::Mutex::new(script));
+        let run = move |inner: HeaderMap| -> ScriptedFut {
+            let bearer = inner
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let step = script.lock().unwrap().remove(0);
+            let seen_in = seen_in.clone();
+            Box::pin(async move {
+                seen_in.lock().unwrap().push(bearer);
+                if let Some(sub) = step.0 {
+                    crate::state::record_dead_dispatch_token(sub);
+                }
+                Ok::<_, (StatusCode, String)>(
+                    Response::builder()
+                        .status(step.1)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+            })
+        };
+        (seen, run)
+    }
+
+    fn fresh_inner(bearer: &str, key: &str) -> (HeaderMap, ThqDispatchEntry) {
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, format!("Bearer {bearer}").parse().unwrap());
+        (h, entry(key, "https://agent-vhost.example.com"))
+    }
+
+    /// THE LEG: a 403 WITH the dead-token signal → the Bearer is replaced
+    /// once (the injected re-exchange), the call retried once, the fresh
+    /// answer returned — exactly two inner calls, the second on the FRESH
+    /// Bearer. The re-mint is NOT a loop: a second dead answer surfaces.
+    #[tokio::test]
+    async fn ruling_v_dead_inner_bearer_is_replaced_once_and_retried_once() {
+        let (state, _auth) = dispatch_state("https://auth-issuer.example.com");
+        let (seen, run) = scripted_run(vec![
+            (Some("sub-dead-1"), StatusCode::FORBIDDEN),
+            (None, StatusCode::OK),
+        ]);
+        let reexchanges = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let re_in = reexchanges.clone();
+        let (inner, entry) = fresh_inner("stale-bearer", "agent-sub-rv");
+        let resp = run_dispatch_inner(&state, "rv-agent", inner, entry, run, move || {
+            re_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (h, e) = fresh_inner("fresh-bearer", "agent-sub-rv");
+            std::future::ready(Ok::<_, (StatusCode, String)>((h, e)))
+        })
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "the fresh call's answer is returned");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec!["Bearer stale-bearer", "Bearer fresh-bearer"],
+            "exactly two inner calls, the second on the replaced Bearer"
+        );
+        assert_eq!(reexchanges.load(std::sync::atomic::Ordering::SeqCst), 1, "ONE re-mint");
+    }
+
+    /// Bound (i) ONCE: a re-mint the IdP rejects on that arm is NOT retried
+    /// again — two inner calls total, the second 403 surfaces as-is (the
+    /// contract reopens, said loud in the journal).
+    #[tokio::test]
+    async fn ruling_v_a_second_dead_answer_surfaces_as_is_never_a_loop() {
+        let (state, _auth) = dispatch_state("https://auth-issuer.example.com");
+        let (seen, run) = scripted_run(vec![
+            (Some("sub-dead-1"), StatusCode::FORBIDDEN),
+            (Some("sub-dead-1"), StatusCode::FORBIDDEN),
+        ]);
+        let (inner, entry) = fresh_inner("stale-bearer", "agent-sub-rv2");
+        let resp = run_dispatch_inner(&state, "rv-agent", inner, entry, run, || {
+            let (h, e) = fresh_inner("fresh-bearer", "agent-sub-rv2");
+            std::future::ready(Ok::<_, (StatusCode, String)>((h, e)))
+        })
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "surfaces as-is");
+        assert_eq!(seen.lock().unwrap().len(), 2, "no third call");
+    }
+
+    /// Bound (ii) retryable:FALSE only — the signal is what the auth layer
+    /// withholds on a retryable:true degradation; a 403 WITHOUT a signal is
+    /// an honest Cedar denial: one call, no re-mint.
+    #[tokio::test]
+    async fn ruling_v_a_403_without_the_signal_is_never_re_minted() {
+        let (state, _auth) = dispatch_state("https://auth-issuer.example.com");
+        let (seen, run) = scripted_run(vec![(None, StatusCode::FORBIDDEN)]);
+        let (inner, entry) = fresh_inner("fine-bearer", "agent-sub-rv3");
+        let resp = run_dispatch_inner(&state, "rv-agent", inner, entry, run, || {
+            panic!("a policy denial must never re-mint");
+            #[allow(unreachable_code)]
+            std::future::ready(Ok::<_, (StatusCode, String)>(fresh_inner("x", "y")))
+        })
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(seen.lock().unwrap().len(), 1, "single-shot");
+    }
+
+    /// Open mode (no auth configured) stays single-shot on every status —
+    /// the RULING V leg requires an IdP to have declared anything.
+    #[tokio::test]
+    async fn ruling_v_open_mode_remains_single_shot() {
+        let state = open_state();
+        let (seen, run) = scripted_run(vec![(Some("sub-dead"), StatusCode::FORBIDDEN)]);
+        let (inner, entry) = fresh_inner("any", "agent-sub-rv4");
+        let resp = run_dispatch_inner(&state, "rv-agent", inner, entry, run, || {
+            panic!("open mode never re-mints");
+            #[allow(unreachable_code)]
+            std::future::ready(Ok::<_, (StatusCode, String)>(fresh_inner("x", "y")))
+        })
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// The 401 leg is unchanged and does not compose with the RULING V leg:
+    /// a 401 WITH a dead-token signal takes the 401 path alone (one
+    /// re-exchange, one retry) — never two retries in one request.
+    #[tokio::test]
+    async fn the_401_leg_still_retries_once_and_never_composes() {
+        let (state, _auth) = dispatch_state("https://auth-issuer.example.com");
+        let (seen, run) = scripted_run(vec![
+            (Some("sub-dead"), StatusCode::UNAUTHORIZED),
+            (None, StatusCode::OK),
+        ]);
+        let (inner, entry) = fresh_inner("stale-bearer", "agent-sub-rv5");
+        let resp = run_dispatch_inner(&state, "rv-agent", inner, entry, run, || {
+            let (h, e) = fresh_inner("fresh-bearer", "agent-sub-rv5");
+            std::future::ready(Ok::<_, (StatusCode, String)>((h, e)))
+        })
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(seen.lock().unwrap().len(), 2, "401 path: exactly one retry");
     }
 }

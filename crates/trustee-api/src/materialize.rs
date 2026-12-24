@@ -301,7 +301,22 @@ fn apply_one(trustee_home: &Path, p: &serde_json::Value) -> Result<ProfileOutcom
     // stay, the marker records the drain). Flipping back to running
     // re-materializes via the fingerprint miss.
     if desired_state != "running" {
-        let was_materialized = marker_path.exists();
+        // 0.23.27: the drain is a TRANSITION, not a state. The drain writes a
+        // marker (`"materialized": false`), so testing the marker's mere
+        // EXISTENCE re-drained an already-drained user on every THQ cycle —
+        // an idempotent no-op WARNed ~2,880×/day for Forugh-nox
+        // (c0d4bf51, W331 hygiene datum), burying the real lines. A marker
+        // that says `materialized: false` is already drained → the GATED
+        // path (INFO). A marker that is unparseable but present is treated
+        // as materialized (the pre-fix conservative behaviour — it drains
+        // once and rewrites a parseable marker).
+        let was_materialized = match std::fs::read_to_string(&marker_path) {
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => v.get("materialized").and_then(|m| m.as_bool()) != Some(false),
+                Err(_) => true,
+            },
+            Err(_) => false,
+        };
         if was_materialized {
             let _ = std::fs::remove_file(user_dir.join("config").join("trustee.toml"));
             let _ = std::fs::remove_file(user_dir.join(".env"));
@@ -318,7 +333,7 @@ fn apply_one(trustee_home: &Path, p: &serde_json::Value) -> Result<ProfileOutcom
             .map_err(|e| format!("write marker: {e}"))?;
             tracing::warn!(
                 target: "thq",
-                "THQ apply: profile {profile_id} DRAINED (desired_state={desired_state}) —                  overlay and secrets removed; history preserved"
+                "THQ apply: profile {profile_id} DRAINED (desired_state={desired_state}) — overlay and secrets removed; history preserved"
             );
             return Ok(ProfileOutcome::Gated {
                 desired: desired_state,
@@ -1063,6 +1078,83 @@ mod tests {
         let report = apply_profiles(&home, &fixture_payload("k=v"));
         assert_eq!(report.profiles[0].outcome, ProfileOutcome::Applied);
         assert!(ud.join("config").join("trustee.toml").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 0.23.27 — the drain is ONCE PER TRANSITION: a second stopped cycle
+    /// over an already-drained marker must take the GATED path (no re-drain,
+    /// no second WARN) — the W331 churn class (~2,880 WARNs/day for one
+    /// idempotent no-op).
+    #[test]
+    fn a_drained_marker_is_not_re_drained_on_the_next_cycle() {
+        let home = tmp("drain-once");
+        apply_profiles(&home, &fixture_payload("k=v"));
+        let ud = user_dir(&home, "prof-1111");
+
+        // cycle 1: the transition — drains
+        let report = apply_profiles(&home, &gated_payload("stopped"));
+        assert_eq!(
+            report.profiles[0].outcome,
+            ProfileOutcome::Gated {
+                desired: "stopped".into(),
+                drained: true
+            }
+        );
+        let drained_marker = std::fs::read_to_string(ud.join("materialized.json")).unwrap();
+
+        // cycle 2: already drained — GATED, drained: false, marker untouched
+        let report = apply_profiles(&home, &gated_payload("stopped"));
+        assert_eq!(
+            report.profiles[0].outcome,
+            ProfileOutcome::Gated {
+                desired: "stopped".into(),
+                drained: false
+            },
+            "an already-drained marker must not re-drain"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ud.join("materialized.json")).unwrap(),
+            drained_marker,
+            "the drained marker is not rewritten"
+        );
+
+        // cycle 3: still stopped — still GATED, never a drain
+        let report = apply_profiles(&home, &gated_payload("stopped"));
+        assert!(matches!(
+            report.profiles[0].outcome,
+            ProfileOutcome::Gated { drained: false, .. }
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 0.23.27 — an UNPARSEABLE marker that is present still drains once
+    /// (the pre-fix conservative behaviour) and leaves a parseable drained
+    /// marker behind, so the NEXT cycle gates instead of churning.
+    #[test]
+    fn an_unparseable_marker_drains_once_then_gates() {
+        let home = tmp("drain-unparseable");
+        let ud = user_dir(&home, "prof-1111");
+        std::fs::create_dir_all(ud.join("config")).unwrap();
+        std::fs::write(ud.join("config").join("trustee.toml"), "[agent]\n").unwrap();
+        std::fs::write(ud.join(".env"), "K=V\n").unwrap();
+        std::fs::write(ud.join("materialized.json"), "{not json").unwrap();
+
+        let report = apply_profiles(&home, &gated_payload("stopped"));
+        assert!(matches!(
+            report.profiles[0].outcome,
+            ProfileOutcome::Gated { drained: true, .. }
+        ));
+        assert!(!ud.join(".env").exists(), "secrets removed on the drain");
+        let marker: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(ud.join("materialized.json")).unwrap())
+                .unwrap();
+        assert_eq!(marker["materialized"], false);
+
+        let report = apply_profiles(&home, &gated_payload("stopped"));
+        assert!(matches!(
+            report.profiles[0].outcome,
+            ProfileOutcome::Gated { drained: false, .. }
+        ));
         let _ = std::fs::remove_dir_all(&home);
     }
 

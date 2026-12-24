@@ -1829,6 +1829,10 @@ async fn execute_command_inner(
                     format!("MCP loader unavailable: {}", e),
                 )
             })?;
+        // 0.23.27 THE LOADER-DOWN NOTICE (Rahnama b08be309): the session is
+        // told its own surface — a STANDING condition while the attached
+        // loader carries DOWN servers; cleared (None) when all bound.
+        session.surface_notice = crate::state::surface_notice_for(&mcp_loader);
         session.mcp_loader = mcp_loader;
 
         session.token_store = Some(token_store.clone());
@@ -2010,6 +2014,10 @@ fn spawn_async_prep(
             return;
         }
         session.mcp_loader = mcp_loader;
+        // 0.23.27 THE LOADER-DOWN NOTICE — the async arm's birth carries the
+        // same standing condition (the loader is resolved HERE, after the
+        // permit; the notice rides the session into execute_command).
+        session.surface_notice = crate::state::surface_notice_for(&session.mcp_loader);
         session.token_store = Some(token_store);
         session.workflow_permit = Some(permit);
         // Pending → Running happens INSIDE execute_command (trustee-core,

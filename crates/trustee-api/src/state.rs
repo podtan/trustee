@@ -34,6 +34,26 @@ tokio::task_local! {
     /// a bit-identical no-op for them. The ec3e0622 guarantee: token claims
     /// can never re-home a principal.
     static USER_KEY_OVERRIDE: String;
+    /// RULING V (CPO 352aaefb, 2026-12-24 — the ADD496-bounded re-mint): the
+    /// DEAD-INNER-BEARER signal. Scoped by [`in_dispatch_scope_tracked`] around
+    /// the INNER call of a THQ dispatch; set by the auth layer
+    /// ([`record_dead_dispatch_token`]) when the IdP declares the presented
+    /// Bearer dead (enrichment `AuthDegraded { retryable: false }` — a
+    /// per-token answer, never a transport blip), carrying the sub. Read by
+    /// `run_dispatch` after the call: a 403 WITH a signal is the dead-token
+    /// class → the cached dispatch Bearer is replaced ONCE and the inner
+    /// call retried ONCE; a 403 WITHOUT one is an honest Cedar denial.
+    static DEAD_DISPATCH_TOKEN: std::sync::Arc<std::sync::Mutex<Option<String>>>;
+}
+
+/// Record that the inner dispatch Bearer was declared dead by the IdP
+/// (RULING V). A no-op outside a dispatch scope — the OUTER caller's
+/// validation (THQ's own admin Bearer) runs before the scope opens and is
+/// never recorded here, so the signal names exactly the inner leg.
+pub(crate) fn record_dead_dispatch_token(sub: &str) {
+    let _ = DEAD_DISPATCH_TOKEN.try_with(|cell| {
+        *cell.lock().expect("dead-dispatch-token cell poisoned") = Some(sub.to_string());
+    });
 }
 
 /// The effective namespace key for `user_key` under the active dispatch
@@ -48,6 +68,18 @@ pub(crate) fn effective_user_key(user_key: &str) -> String {
 /// pins to the binding's key (see [`USER_KEY_OVERRIDE`]).
 pub(crate) async fn in_dispatch_scope<F: std::future::Future>(user_key: &str, fut: F) -> F::Output {
     USER_KEY_OVERRIDE.scope(user_key.to_string(), fut).await
+}
+
+/// [`in_dispatch_scope`] with the RULING V dead-token cell: `signal` is
+/// shared with the caller (who reads it after the call) and reachable from
+/// inside via the [`DEAD_DISPATCH_TOKEN`] task-local (set by the auth layer).
+pub(crate) async fn in_dispatch_scope_tracked<F: std::future::Future>(
+    user_key: &str,
+    signal: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    fut: F,
+) -> F::Output {
+    let fut = USER_KEY_OVERRIDE.scope(user_key.to_string(), fut);
+    DEAD_DISPATCH_TOKEN.scope(signal, fut).await
 }
 
 /// Deterministic re-link of pre-rotation homes (nghr ec3e0622 acceptance 3).
@@ -235,6 +267,36 @@ pub struct McpLoaderEntry {
 
 /// Minimum delay before retrying a failed MCP loader build (16C).
 pub const MCP_BUILD_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// THE LOADER-DOWN NOTICE, first-turn leg (0.23.27; Rahnama's ruling
+/// b08be309 — "a session knows its own surface at birth"): the plain-words
+/// notice naming the servers that FAILED to bind, for `Session::
+/// surface_notice` (prepended to the system template beside the identity
+/// while set). `None` when every configured server bound — a full surface
+/// is never announced. The names are the SAME names the anchored journal
+/// line carries (`MCP loader DOWN servers: … servers=[…]`), so the agent's
+/// notice and the operator's census read one vocabulary.
+pub(crate) fn surface_notice_for(
+    loader: &Option<std::sync::Arc<abk::agent::McpToolLoader>>,
+) -> Option<String> {
+    let loader = loader.as_ref()?;
+    let down: Vec<&str> = loader
+        .server_statuses
+        .iter()
+        .filter(|s| !s.connected)
+        .map(|s| s.name.as_str())
+        .collect();
+    if down.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "⚠ MCP SURFACE REDUCED (engine notice): {} of {} configured MCP servers failed to bind at spawn and are unavailable: {}. Bound: {} tools. Their verbs are absent by construction — not an error, not a permission denial. State the gap plainly when a task needs them.",
+        down.len(),
+        loader.server_statuses.len(),
+        down.join(", "),
+        loader.tool_count
+    ))
+}
 
 /// Maximum age of a cached MCP toolset manifest (42131deb).
 ///
@@ -1577,6 +1639,31 @@ impl ServerState {
                     servers.join(", "),
                     built.tool_count
                 );
+                // THE LOADER-DOWN NOTICE, journal leg (0.23.27; Rahnama's
+                // ruling b08be309 — the block-451/W328 lesson: an ANCHORED,
+                // countable grammar, never a bare substring): one WARN per
+                // build with DOWN servers — level + target + the named
+                // servers + the tool count — so the census and the watches
+                // read the class on the record head instead of grepping an
+                // INFO line for `(DOWN)`. The parity line above is
+                // unchanged (the 16C acceptance reads it).
+                let down: Vec<&str> = built
+                    .server_statuses
+                    .iter()
+                    .filter(|s| !s.connected)
+                    .map(|s| s.name.as_str())
+                    .collect();
+                if !down.is_empty() {
+                    tracing::warn!(
+                        target: "trustee_api::state",
+                        "MCP loader DOWN servers: user={} down={} of={} servers=[{}] total_tools={}",
+                        &user_hash[..8.min(user_hash.len())],
+                        down.len(),
+                        built.server_statuses.len(),
+                        down.join(", "),
+                        built.tool_count
+                    );
+                }
                 Some(std::sync::Arc::new(built))
             }
             _ => None,
@@ -2447,6 +2534,67 @@ mod mcp_loader_cache_tests {
 
         // The old Arc stays valid for in-flight sessions (no panic, no revoke).
         let _still_usable = v1.as_ref().unwrap().tool_count;
+    }
+
+    /// 0.23.27 THE LOADER-DOWN NOTICE (Rahnama b08be309): a build with a DOWN
+    /// server yields a notice naming it (the same name the anchored WARN
+    /// carries); a loader with no DOWN servers yields None — a full surface
+    /// is never announced; a disabled loader (None) is silent.
+    #[tokio::test]
+    async fn surface_notice_names_down_servers_and_is_silent_when_all_bound() {
+        let state = state_with_shared("[server]\nport = 8080\n");
+        let user = TempUser::new("surface-notice");
+        let ts = Arc::new(pep::MemoryTokenStore::new());
+
+        user.write_overlay("[mcp]\nenabled = true\n\n[[mcp.servers]]\nname = \"fame\"\nurl = \"http://127.0.0.1:9/sse\"\n\n[[mcp.servers]]\nname = \"tocpi\"\nurl = \"http://127.0.0.1:9/other\"\n");
+        let loader = state
+            .get_or_build_mcp_loader(&user.key, &ts)
+            .await
+            .unwrap();
+        let notice = surface_notice_for(&loader).expect("two DOWN servers → a notice");
+        assert!(notice.contains("2 of 2"), "counts: {notice}");
+        assert!(notice.contains("fame, tocpi"), "names both, in config order: {notice}");
+        assert!(notice.starts_with("⚠ MCP SURFACE REDUCED"), "anchored head: {notice}");
+
+        assert!(
+            surface_notice_for(&None).is_none(),
+            "a disabled loader never announces"
+        );
+    }
+
+    /// RULING V (CPO 352aaefb): the dead-token cell is write-reachable ONLY
+    /// inside a tracked dispatch scope, and the caller reads what the scope
+    /// wrote — outside a scope the record is a silent no-op (the OUTER
+    /// caller's validation never leaks into the inner leg's signal).
+    #[tokio::test]
+    async fn dead_dispatch_token_cell_is_scope_local() {
+        let cell = std::sync::Arc::new(std::sync::Mutex::new(None));
+        {
+            let cell_in = cell.clone();
+            let _ = in_dispatch_scope_tracked(
+                "u-key",
+                cell_in,
+                async { record_dead_dispatch_token("sub-dead") },
+            )
+            .await;
+        }
+        assert_eq!(
+            cell.lock().unwrap().as_deref(),
+            Some("sub-dead"),
+            "the scope's write is visible to the caller"
+        );
+
+        // Outside any scope: a no-op, never a panic.
+        record_dead_dispatch_token("sub-outer");
+        assert_eq!(
+            cell.lock().unwrap().as_deref(),
+            Some("sub-dead"),
+            "an out-of-scope record writes nothing"
+        );
+
+        // The plain (untracked) scope opens no cell → still a no-op.
+        let _ = in_dispatch_scope("u-key", async { record_dead_dispatch_token("x") }).await;
+        assert_eq!(cell.lock().unwrap().as_deref(), Some("sub-dead"));
     }
 
     #[tokio::test]

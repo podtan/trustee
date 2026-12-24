@@ -576,6 +576,18 @@ impl AuthState {
             .enrich_claims_with_userinfo(&mut claims, token, issuer_url, None)
             .await
         {
+            // RULING V (CPO 352aaefb, 2026-12-24): a NON-retryable degradation
+            // is the IdP's per-token ANSWER — userinfo rejected THIS Bearer
+            // (400/401 invalid_token), the token is dead, no transport blip.
+            // Inside a THQ dispatch scope that is the inner dispatch Bearer:
+            // record it (sub) so `run_dispatch` can replace it ONCE (the
+            // contract's own remedy — ADD496 binds the re-mint, no
+            // sub-class). On retryable:true (transport) NOTHING is recorded —
+            // the resolver root stays visible, no re-mint through a blip.
+            // Outside a scope this is a no-op (the outer caller's token).
+            if e.is_auth_degraded() && !e.retryable() {
+                crate::state::record_dead_dispatch_token(&claims.sub);
+            }
             tracing::error!(
                 "userinfo enrichment FAILED for sub {}: {} — principal carries NO role/groups; \
                  with Cedar enabled every request will be DENIED until enrichment succeeds \
