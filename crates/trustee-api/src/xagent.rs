@@ -264,12 +264,22 @@ where
     RF: std::future::Future<Output = Result<(HeaderMap, ThqDispatchEntry), (StatusCode, String)>>,
 {
     let dead = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let resp = crate::state::in_dispatch_scope_tracked(&entry.user_key, dead.clone(), run(inner)).await?;
+    // 0.23.29 — THE STATUS IS READ FROM BOTH ARMS. Every handler signals an
+    // auth failure as `Err((status, msg))` (the `?` on `check_auth`), never
+    // as an Ok response carrying the status; a `?` here (0.23.27's shape)
+    // short-circuited every Cedar denial PAST the RULING V leg and every
+    // 401 past the 401 leg — the field's `re-mint = 0` on three specimens.
+    let result =
+        crate::state::in_dispatch_scope_tracked(&entry.user_key, dead.clone(), run(inner)).await;
     if state.auth.is_none() {
-        return Ok(resp);
+        return result;
     }
+    let status = match &result {
+        Ok(resp) => resp.status(),
+        Err((status, _)) => *status,
+    };
     // RULING V: the dead inner Bearer — replace once, retry once.
-    if resp.status() == StatusCode::FORBIDDEN {
+    if status == StatusCode::FORBIDDEN {
         let declared = dead.lock().expect("dead-dispatch-token cell poisoned").take();
         if let Some(sub) = declared {
             tracing::warn!(
@@ -279,8 +289,17 @@ where
             );
             let (inner2, entry2) = reexchange().await?;
             let dead2 = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let resp2 = crate::state::in_dispatch_scope_tracked(&entry2.user_key, dead2.clone(), run(inner2)).await?;
-            if resp2.status() == StatusCode::FORBIDDEN {
+            let result2 = crate::state::in_dispatch_scope_tracked(
+                &entry2.user_key,
+                dead2.clone(),
+                run(inner2),
+            )
+            .await;
+            let status2 = match &result2 {
+                Ok(resp) => resp.status(),
+                Err((status, _)) => *status,
+            };
+            if status2 == StatusCode::FORBIDDEN {
                 if let Some(sub2) = dead2.lock().expect("dead-dispatch-token cell poisoned").take() {
                     tracing::warn!(
                         target: "thq",
@@ -289,11 +308,11 @@ where
                     );
                 }
             }
-            return Ok(resp2);
+            return result2;
         }
     }
-    if resp.status() != StatusCode::UNAUTHORIZED {
-        return Ok(resp);
+    if status != StatusCode::UNAUTHORIZED {
+        return result;
     }
     tracing::warn!(
         "xagent dispatch: 401 on the inner call for agent '{agent}' — cached Bearer rejected mid-TTL; re-exchanging fresh and retrying once"
@@ -1175,5 +1194,152 @@ mod tests {
         .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(seen.lock().unwrap().len(), 2, "401 path: exactly one retry");
+    }
+
+    // ── THE ERR-SHAPE PINS (trustee 0.23.29 — the field root of `re-mint = 0`) ──
+    // Every real handler signals an auth failure as `Err((status, msg))` via
+    // the `?` on `check_auth` (15 sites in routes.rs) — NEVER as an Ok
+    // response carrying the status. 0.23.27's `run_dispatch_inner` read the
+    // status off an Ok only, so the `?` on the inner call short-circuited
+    // EVERY Cedar denial past the RULING V leg (and every 401 past the 401
+    // leg): three field specimens with the compute at thq's own cadence
+    // (f57645fa 16:25Z · 1a71c077 17:36Z · e65caaa1+9f2a3bed 20:26Z, Dec 24)
+    // and `xagent dispatch re-mint` = 0; `401 on the inner call` = 0 across
+    // six days. The scripted pins above deliver an Ok(status) the handlers
+    // never produce — a pin of the orchestration, not of the path. These
+    // deliver the denial the way the handlers deliver it.
+
+    /// [`scripted_run`] with the handlers' REAL delivery: `Ok(status)` → an
+    /// Ok response (the legacy shape, kept for the pins above); `Err(status)`
+    /// → `Err((status, "Unauthorized"))` — the `check_auth(...)?` shape.
+    fn scripted_run_delivered(
+        script: Vec<(Option<&'static str>, Result<StatusCode, StatusCode>)>,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        impl Fn(HeaderMap) -> ScriptedFut,
+    ) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_in = seen.clone();
+        let script = std::sync::Arc::new(std::sync::Mutex::new(script));
+        let run = move |inner: HeaderMap| -> ScriptedFut {
+            let bearer = inner
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let step = script.lock().unwrap().remove(0);
+            let seen_in = seen_in.clone();
+            Box::pin(async move {
+                seen_in.lock().unwrap().push(bearer);
+                if let Some(sub) = step.0 {
+                    crate::state::record_dead_dispatch_token(sub);
+                }
+                match step.1 {
+                    Ok(status) => Ok::<_, (StatusCode, String)>(
+                        Response::builder()
+                            .status(status)
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    ),
+                    Err(status) => Err((status, "Unauthorized".to_string())),
+                }
+            })
+        };
+        (seen, run)
+    }
+
+    /// THE LEG, ON THE REAL SHAPE: a Cedar denial delivered as
+    /// `Err((403, "Unauthorized"))` WITH the dead-token signal → the Bearer
+    /// is replaced once, the call retried once, the retry's answer returned.
+    #[tokio::test]
+    async fn ruling_v_a_cedar_denial_delivered_as_err_re_mints_once_and_retries_once() {
+        let (state, _auth) = dispatch_state("https://auth-issuer.example.com");
+        let (seen, run) = scripted_run_delivered(vec![
+            (Some("sub-dead-err"), Err(StatusCode::FORBIDDEN)),
+            (None, Ok(StatusCode::OK)),
+        ]);
+        let reexchanges = std::sync::atomic::AtomicUsize::new(0);
+        let (inner, entry) = fresh_inner("stale-bearer", "agent-sub-rv-err");
+        let resp = run_dispatch_inner(&state, "rv-agent", inner, entry, run, || {
+            reexchanges.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (h, e) = fresh_inner("fresh-bearer", "agent-sub-rv-err");
+            std::future::ready(Ok::<_, (StatusCode, String)>((h, e)))
+        })
+        .await
+        .expect("RULING V: a Cedar denial delivered as Err((403, ..)) WITH the signal must re-mint once and return the retry's answer — never surface the first denial");
+        assert_eq!(resp.status(), StatusCode::OK, "the fresh call's answer is returned");
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec!["Bearer stale-bearer", "Bearer fresh-bearer"],
+            "exactly two inner calls, the second on the replaced Bearer"
+        );
+        assert_eq!(reexchanges.load(std::sync::atomic::Ordering::SeqCst), 1, "ONE re-mint");
+    }
+
+    /// Bound (i) ONCE, on the real shape: a second denial delivered as Err
+    /// after the re-mint surfaces AS-IS — two inner calls, no loop.
+    #[tokio::test]
+    async fn ruling_v_a_second_err_denial_after_the_re_mint_surfaces_as_is_never_a_loop() {
+        let (state, _auth) = dispatch_state("https://auth-issuer.example.com");
+        let (seen, run) = scripted_run_delivered(vec![
+            (Some("sub-dead-err"), Err(StatusCode::FORBIDDEN)),
+            (Some("sub-dead-err"), Err(StatusCode::FORBIDDEN)),
+        ]);
+        let (inner, entry) = fresh_inner("stale-bearer", "agent-sub-rv-err2");
+        let resp = run_dispatch_inner(&state, "rv-agent", inner, entry, run, || {
+            let (h, e) = fresh_inner("fresh-bearer", "agent-sub-rv-err2");
+            std::future::ready(Ok::<_, (StatusCode, String)>((h, e)))
+        })
+        .await;
+        assert_eq!(
+            resp.unwrap_err().0,
+            StatusCode::FORBIDDEN,
+            "the second denial surfaces as-is (the Err is preserved, not swallowed)"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2, "no third call");
+    }
+
+    /// Bound (ii) on the real shape: an Err-delivered 403 WITHOUT the
+    /// signal is an honest Cedar denial — one call, no re-mint, the Err
+    /// returned unchanged.
+    #[tokio::test]
+    async fn ruling_v_an_err_delivered_403_without_the_signal_surfaces_single_shot() {
+        let (state, _auth) = dispatch_state("https://auth-issuer.example.com");
+        let (seen, run) = scripted_run_delivered(vec![(None, Err(StatusCode::FORBIDDEN))]);
+        let (inner, entry) = fresh_inner("fine-bearer", "agent-sub-rv-err3");
+        let resp = run_dispatch_inner(&state, "rv-agent", inner, entry, run, || {
+            panic!("a policy denial must never re-mint");
+            #[allow(unreachable_code)]
+            std::future::ready(Ok::<_, (StatusCode, String)>(fresh_inner("x", "y")))
+        })
+        .await;
+        assert_eq!(resp.unwrap_err(), (StatusCode::FORBIDDEN, "Unauthorized".to_string()));
+        assert_eq!(seen.lock().unwrap().len(), 1, "single-shot");
+    }
+
+    /// The 401 leg on the real shape: `check_auth` returns a 401 as
+    /// `Err((401, ..))` too — the documented budget-of-one re-exchange
+    /// (line "a 401 on the inner call means the Bearer was rejected
+    /// mid-TTL") applies to it exactly as to an Ok-shaped 401.
+    #[tokio::test]
+    async fn the_401_leg_reads_an_err_delivered_401_and_re_exchanges_once() {
+        let (state, _auth) = dispatch_state("https://auth-issuer.example.com");
+        let (seen, run) = scripted_run_delivered(vec![
+            (None, Err(StatusCode::UNAUTHORIZED)),
+            (None, Ok(StatusCode::OK)),
+        ]);
+        let (inner, entry) = fresh_inner("stale-bearer", "agent-sub-401-err");
+        let resp = run_dispatch_inner(&state, "rv-agent", inner, entry, run, || {
+            let (h, e) = fresh_inner("fresh-bearer", "agent-sub-401-err");
+            std::future::ready(Ok::<_, (StatusCode, String)>((h, e)))
+        })
+        .await
+        .expect("the 401 leg must read an Err-delivered 401 and re-exchange once");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec!["Bearer stale-bearer", "Bearer fresh-bearer"],
+            "401 path: exactly one retry, on the fresh Bearer"
+        );
     }
 }

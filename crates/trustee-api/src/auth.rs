@@ -290,8 +290,11 @@ struct ValidationCache {
 
 #[derive(Default)]
 struct ValidationCacheInner {
-    /// token-hash → (claims, valid_until as unix seconds)
-    entries: HashMap<[u8; 16], (JwtClaims, i64)>,
+    /// token-hash → (claims, valid_until as unix seconds, DEGRADED).
+    /// 0.23.29 / RULING V AMENDED: the degraded flag rides the entry so a HIT
+    /// on a degraded validation is recognizable — a hit that returned the
+    /// role-less claims silently carried no dead-token signal (W335's root).
+    entries: HashMap<[u8; 16], (JwtClaims, i64, bool)>,
     /// (sub, issuer) pairs already announced once at INFO.
     first_sight: HashSet<(String, String)>,
 }
@@ -303,44 +306,47 @@ impl ValidationCache {
         }
     }
 
-    /// Cached claims if present and still fresh.
-    fn get(&self, key: &[u8; 16], now: i64) -> Option<JwtClaims> {
+    /// Cached claims if present and still fresh, with the entry's DEGRADED
+    /// flag (`true` = enrichment failed when it was stored — a hit on it
+    /// denies; the caller records the dead token inside a dispatch scope).
+    fn get(&self, key: &[u8; 16], now: i64) -> Option<(JwtClaims, bool)> {
         let inner = self.inner.lock().expect("validation cache poisoned");
         inner
             .entries
             .get(key)
-            .filter(|(_, until)| *until > now)
-            .map(|(claims, _)| claims.clone())
+            .filter(|(_, until, _)| *until > now)
+            .map(|(claims, _, degraded)| (claims.clone(), *degraded))
     }
 
     /// Store a fresh validation result with
-    /// `valid_until = min(exp - grace, now + ttl)`. A near-expiry token is
-    /// inserted harmlessly — `get` filters by time, so it is born stale.
-    fn put_with_ttl(&self, key: [u8; 16], claims: JwtClaims, now: i64, ttl: i64) {
+    /// `valid_until = min(exp - grace, now + ttl)` and its degraded flag. A
+    /// near-expiry token is inserted harmlessly — `get` filters by time, so
+    /// it is born stale.
+    fn put_with_ttl(&self, key: [u8; 16], claims: JwtClaims, now: i64, ttl: i64, degraded: bool) {
         let valid_until = (claims.exp - CACHE_EXP_GRACE_SECS).min(now + ttl);
         let mut inner = self.inner.lock().expect("validation cache poisoned");
         if inner.entries.len() >= CACHE_MAX_ENTRIES {
             // Prefer dropping expired entries; if the map is all-hot, clear
             // rather than random-evict live sessions. The cache is an
             // optimization — correctness never depends on a hit.
-            inner.entries.retain(|_, (_, until)| *until > now);
+            inner.entries.retain(|_, (_, until, _)| *until > now);
             if inner.entries.len() >= CACHE_MAX_ENTRIES {
                 inner.entries.clear();
             }
         }
-        inner.entries.insert(key, (claims, valid_until));
+        inner.entries.insert(key, (claims, valid_until, degraded));
     }
 
     /// Store a HEALTHY validation (enrichment succeeded) for CACHE_TTL_SECS.
     fn put(&self, key: [u8; 16], claims: JwtClaims, now: i64) {
-        self.put_with_ttl(key, claims, now, CACHE_TTL_SECS);
+        self.put_with_ttl(key, claims, now, CACHE_TTL_SECS, false);
     }
 
     /// Store a DEGRADED validation (enrichment failed → role-less principal)
     /// for DEGRADED_CACHE_TTL_SECS only — a hit on it denies, so it must not
     /// outlive the IdP's recovery. Same expiry floor (exp - grace) as `put`.
     fn put_degraded(&self, key: [u8; 16], claims: JwtClaims, now: i64) {
-        self.put_with_ttl(key, claims, now, DEGRADED_CACHE_TTL_SECS);
+        self.put_with_ttl(key, claims, now, DEGRADED_CACHE_TTL_SECS, true);
     }
 
     /// True on first sight of (sub, issuer) — the one chance to log at INFO.
@@ -475,7 +481,17 @@ impl AuthState {
     pub async fn validate_token_flexible(&self, token: &str) -> anyhow::Result<JwtClaims> {
         let key = validation_cache_key(token);
         let now = unix_now();
-        if let Some(cached) = self.validation_cache.get(&key, now) {
+        if let Some((cached, degraded)) = self.validation_cache.get(&key, now) {
+            // RULING V AMENDED (0.23.29): a DEGRADED hit is a path that
+            // OBSERVES the rejected token exactly as the compute does — the
+            // signal must fire here too, or the re-mint fails on the arm
+            // whenever another caller warmed the 30-s entry first. A no-op
+            // outside a dispatch scope (the outer caller's own degraded
+            // token) — safe everywhere. The compute leg's record lives in
+            // `validate_token_on_flagged`.
+            if degraded {
+                crate::state::record_dead_dispatch_token(&cached.sub);
+            }
             return Ok(cached);
         }
         let (claims, degraded) = self.validate_token_flexible_uncached(token).await?;
@@ -2673,5 +2689,63 @@ mod validation_cache_tests {
         cache.put_degraded(dk, claims_with(100, "thq-near-expiry"), now);
         // exp - 120 s is already past → born stale, never served.
         assert!(cache.get(&dk, now).is_none());
+    }
+
+    /// RULING V AMENDED (CPO 59101ea0, 2026-12-24 — trustee-api 0.20.23):
+    /// the re-mint's signal fires on EVERY path that observes a rejected
+    /// token — the uncached leg AND a DEGRADED ValidationCache HIT inside a
+    /// dispatch scope. The entry carries its degraded flag; a hit on a
+    /// degraded entry records the dead dispatch token exactly as the
+    /// compute does (a no-op outside a scope — safe everywhere). W335's
+    /// first specimen: the entry was `(claims, until)` and the hit returned
+    /// the role-less claims SILENTLY — the signal lived only in the compute.
+    #[tokio::test]
+    async fn a_degraded_cache_hit_inside_a_dispatch_scope_records_the_dead_token() {
+        let config_toml = "[dev]\nlocal_dev_mode = true\n\n[oidc]\nissuer_url = \"http://127.0.0.1:9\"\nclient_id = \"trustee-api\"\n";
+        let config = AuthConfig::from_toml(config_toml).expect("dev+oidc TOML must parse");
+        let auth = AuthState::new(config);
+        let now = unix_now();
+        let token = "inner-bearer-dead";
+        let key = validation_cache_key(token);
+        let claims = claims_with(900, "sub-dead-hit");
+        auth.validation_cache.put_degraded(key, claims, now);
+
+        // The HIT: served from the cache (no IdP — the issuer is a blackhole)
+        // AND recorded inside the scope.
+        let cell = Arc::new(std::sync::Mutex::new(None));
+        let served = crate::state::in_dispatch_scope_tracked(
+            "pinned-key",
+            cell.clone(),
+            auth.validate_token_flexible(token),
+        )
+        .await
+        .expect("a degraded cache hit still serves the (role-less) claims");
+        assert_eq!(served.sub, "sub-dead-hit");
+        assert_eq!(
+            cell.lock().unwrap().take(),
+            Some("sub-dead-hit".to_string()),
+            "RULING V AMENDED: a DEGRADED cache HIT inside the dispatch scope must record the dead dispatch token — a silent hit is the re-mint failing on the arm"
+        );
+
+        // A HEALTHY hit records nothing — the signal names a rejected token only.
+        let healthy = "inner-bearer-healthy";
+        auth.validation_cache
+            .put(validation_cache_key(healthy), claims_with(900, "sub-healthy"), now);
+        let cell_h = Arc::new(std::sync::Mutex::new(None));
+        let _ = crate::state::in_dispatch_scope_tracked(
+            "pinned-key",
+            cell_h.clone(),
+            auth.validate_token_flexible(healthy),
+        )
+        .await
+        .unwrap();
+        assert!(
+            cell_h.lock().unwrap().take().is_none(),
+            "a healthy hit never records a dead token"
+        );
+
+        // The flag rides the entry, not the clock: the degraded entry still
+        // expires in 30 s (0.20.20's bar is untouched by the flag).
+        assert!(auth.validation_cache.get(&key, now + 31).is_none());
     }
 }
