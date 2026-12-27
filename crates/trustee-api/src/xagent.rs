@@ -995,21 +995,54 @@ mod tests {
         assert_ne!(t3, t1, "the retry's bearer changed on the wire");
         assert_eq!(idp.exchange_count(), 2, "retry = exactly one re-exchange");
 
-        // A sibling account is independent: its own provider, its own mint,
-        // and A's invalidate never sweeps B.
+        // A sibling account on the SAME credential is a VIEW on the SAME
+        // session slot (CPO RULING ADD597 — THE SESSION SLOT LAW, pep 0.5.32):
+        // its own provider (one per account — the Arc differs), but NO
+        // session of its own — ONE live OAuth2 session per (credential,
+        // audience) per process. The old pin's "B mints its own session" was
+        // the refresh-rotation race's own shape (two holders of one
+        // credential's refresh token — the nox 1:1 rejection signature);
+        // under the cure B is served the slot's current bearer and mints
+        // NOTHING. Re-pinned, not loosened: every assertion here is stronger.
         let eb = entry("agent-sub-b", &idp.issuer);
         state.thq_dispatch.insert("agent-b".to_string(), eb.clone());
         let pb = dispatch_provider(&state, &auth, &eb).await.unwrap();
         assert!(
             !std::sync::Arc::ptr_eq(&p1, &pb),
-            "different accounts get different providers"
+            "different accounts get different providers (views on the slot)"
         );
         let tb = pb.get_token(&aud).await.unwrap();
-        assert_eq!(idp.exchange_count(), 3, "B mints its own session");
+        assert_eq!(
+            idp.exchange_count(),
+            2,
+            "a same-credential sibling shares the slot's session — ZERO new exchanges (ADD597)"
+        );
+        assert_eq!(tb, t3, "B is served the slot's current bearer (the superset contract)");
+        // invalidate() is the SLOT's cache drop: a 401 on the shared access
+        // token is a 401 for every view — B's next read re-mints ONCE for
+        // the whole credential, never once per view.
         p1.invalidate(&aud).await;
         let tb2 = pb.get_token(&aud).await.unwrap();
-        assert_eq!(tb2, tb, "B's cache survived A's invalidate");
-        assert_eq!(idp.exchange_count(), 3, "no sibling sweep, ever");
+        assert_ne!(tb2, tb, "the shared slot's cache drop is slot-wide — B re-mints on its next read");
+        assert_eq!(idp.exchange_count(), 3, "exactly ONE re-mint for the credential, never one per view");
+        assert_eq!(p1.get_token(&aud).await.unwrap(), tb2, "every view of the slot sees the one re-minted bearer");
+        assert_eq!(idp.exchange_count(), 3, "a view's read of a live slot mints nothing");
+
+        // A DIFFERENT credential is a DIFFERENT slot: its own session, and
+        // the first slot's invalidate never reaches it — the independence the
+        // old pin meant, kept where it is TRUE (the field: every profile's
+        // .env credential is distinct — 15/15 on nox).
+        let mut ec = entry("agent-sub-c", &idp.issuer);
+        ec.service_token = Some("another-agent-service-credential".to_string());
+        state.thq_dispatch.insert("agent-c".to_string(), ec.clone());
+        let pc = dispatch_provider(&state, &auth, &ec).await.unwrap();
+        let tc = pc.get_token(&aud).await.unwrap();
+        assert_eq!(idp.exchange_count(), 4, "a different credential mints its OWN slot's session");
+        assert_ne!(tc, tb2, "different slots hold different sessions");
+        p1.invalidate(&aud).await;
+        let tc2 = pc.get_token(&aud).await.unwrap();
+        assert_eq!(tc2, tc, "a sibling SLOT's cache survives the other slot's invalidate");
+        assert_eq!(idp.exchange_count(), 4, "no cross-slot sweep, ever");
     }
 
     #[tokio::test]
