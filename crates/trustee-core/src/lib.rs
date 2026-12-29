@@ -9,6 +9,7 @@
 //! - **Config**: auto-handoff and color parsing from TOML
 
 pub mod config;
+pub mod meter;
 pub mod session;
 pub mod sessions;
 pub mod types;

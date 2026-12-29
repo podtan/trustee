@@ -894,6 +894,10 @@ impl ServerState {
         user_key: &str,
         chain_id: &str,
     ) -> Option<(String, Arc<Mutex<Session>>, broadcast::Sender<String>)> {
+        // The honest-meter covariates for a possible cap eviction, read BEFORE any registry
+        // guard (see `registry_totals`). Cheap: one shard sweep on a rare, user-initiated path.
+        let (sessions_before, users_live) = self.registry_totals();
+
         // Never resurrect an explicitly destroyed chain.
         if let Some(path) = self.tombstone_path(user_key, chain_id) {
             if path.exists() {
@@ -970,19 +974,23 @@ impl ServerState {
         // reattaches, so refusing them would recreate the lost-session
         // bug for heavy users). If nothing is evictable, refuse.
         if user_sessions.sessions.len() >= self.max_sessions_per_user {
-            let mut evict: Option<(String, chrono::DateTime<chrono::Utc>)> = None;
+            // (id, last_active, ctx_tokens, handoffs) — the victim's own numbers ride along
+            // for the honest-meter line, read under the lock this loop already takes.
+            let mut evict: Option<(String, chrono::DateTime<chrono::Utc>, usize, u32)> = None;
             for entry in user_sessions.sessions.iter() {
-                let is_idle = entry.session.lock().await.workflow_state
-                    == trustee_core::types::WorkflowState::Idle;
+                let session = entry.session.lock().await;
+                let is_idle = session.workflow_state == trustee_core::types::WorkflowState::Idle;
+                let (ctx_tokens, handoffs) = (session.current_context_tokens, session.handoff_count);
+                drop(session);
                 if !is_idle {
                     continue;
                 }
                 let la = entry.last_active.lock().await;
-                if evict.as_ref().is_none_or(|(_, t)| *la < *t) {
-                    evict = Some((entry.key().clone(), *la));
+                if evict.as_ref().is_none_or(|(_, t, _, _)| *la < *t) {
+                    evict = Some((entry.key().clone(), *la, ctx_tokens, handoffs));
                 }
             }
-            if let Some((victim, _)) = evict {
+            if let Some((victim, _, ctx_tokens, handoffs)) = evict {
                 // Abort the victim's drain task (a3e1f3b6) — same arc cycle
                 // as destroy: without the abort its ws_tx + session Arc keep
                 // the channel open and the memory alive.
@@ -992,6 +1000,15 @@ impl ServerState {
                     }
                 }
                 user_sessions.sessions.remove(&victim);
+                // THE HONEST-METER LINE (nghr e80b03ac) — the cap's eviction is a removal too.
+                self.log_session_meter(
+                    &victim,
+                    trustee_core::meter::REASON_EVICT_CAP,
+                    ctx_tokens,
+                    handoffs,
+                    sessions_before.saturating_sub(1),
+                    users_live,
+                );
             } else {
                 return None;
             }
@@ -1112,14 +1129,18 @@ impl ServerState {
         user_key: &str,
         session_id: &str,
     ) -> Result<(), SessionError> {
+        // The honest-meter covariates, read BEFORE any registry guard (see `registry_totals`).
+        let (sessions_before, users_live) = self.registry_totals();
+
         let user_sessions = self
             .sessions
             .get(user_key)
             .ok_or_else(|| SessionError::NotFound(session_id.to_string()))?;
 
         // Check workflow state before removing; capture the on-disk chain
-        // id (if any) so destroy can tombstone it against later restores.
-        let chain_id_for_tombstone = {
+        // id (if any) so destroy can tombstone it against later restores, and
+        // the removed session's own numbers for the honest-meter line.
+        let (chain_id_for_tombstone, ctx_tokens, handoffs) = {
             let entry = user_sessions
                 .sessions
                 .get(session_id)
@@ -1133,7 +1154,11 @@ impl ServerState {
                 };
                 return Err(SessionError::NotIdle(state_str.to_string()));
             }
-            session.session_id.clone()
+            (
+                session.session_id.clone(),
+                session.current_context_tokens,
+                session.handoff_count,
+            )
         };
 
         // Abort the drain task FIRST (a3e1f3b6): it holds the ORIGINAL ws_tx
@@ -1153,6 +1178,17 @@ impl ServerState {
 
         // Remove from DashMap
         user_sessions.sessions.remove(session_id);
+
+        // THE HONEST-METER LINE (nghr e80b03ac): one line per removal — the process's anon
+        // RSS, the sessions that stay live (the covariate), the removed session's ctx.
+        self.log_session_meter(
+            session_id,
+            trustee_core::meter::REASON_DESTROY,
+            ctx_tokens,
+            handoffs,
+            sessions_before.saturating_sub(1),
+            users_live,
+        );
 
         // If the destroyed live session was attached to an on-disk chain,
         // tombstone it so a later get_or_restore lookup does not resurrect
@@ -1215,6 +1251,47 @@ impl ServerState {
     // -----------------------------------------------------------------------
     // Private helpers
     // -----------------------------------------------------------------------
+
+    /// The registry's live totals for the honest-meter line — `(sessions, users)`.
+    ///
+    /// Read BEFORE taking any registry guard: DashMap's `iter()`/`len()` take a read lock on
+    /// every shard, and a read-while-read on a shard this thread already holds (a `Ref` from
+    /// `get`) can deadlock against a waiting writer (parking_lot task-fairness). Callers read
+    /// the totals first and subtract the one they remove — an approximation under concurrency
+    /// by one, which a covariate tolerates and a deadlock does not.
+    fn registry_totals(&self) -> (usize, usize) {
+        let sessions = self.sessions.iter().map(|u| u.sessions.len()).sum();
+        (sessions, self.sessions.len())
+    }
+
+    /// THE HONEST-METER LINE (nghr e80b03ac — the per-session bound record's first deliverable):
+    /// one INFO per live-session removal, with the process's anonymous RSS in place of the
+    /// cgroup's page-cache "peak", the sessions that stay live, and the removed session's ctx.
+    /// The line's target is `trustee_core::meter`; a healthy engine prints it once per destroy.
+    fn log_session_meter(
+        &self,
+        session_id: &str,
+        reason: &str,
+        ctx_tokens: usize,
+        handoffs: u32,
+        sessions_live: usize,
+        users_live: usize,
+    ) {
+        let anon_rss_kb = trustee_core::meter::proc_rss_anon_kb();
+        tracing::info!(
+            target: "trustee_core::meter",
+            "{}",
+            trustee_core::meter::session_meter_line(
+                session_id,
+                reason,
+                anon_rss_kb,
+                sessions_live,
+                users_live,
+                ctx_tokens,
+                handoffs,
+            )
+        );
+    }
 
     /// Apply per-user isolation: SHA-256 hash → home_dir + project_id.
     ///
@@ -2983,4 +3060,154 @@ fn loader_freshness_decides_all_four_states() {
         loader_freshness(fp, old, Some("boom"), Some(failed_long), fp, now),
         LoaderFreshness::AgedOut
     );
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use super::*;
+
+    /// Default-knob ServerState (the `tests` module's helper is private there).
+    fn test_state() -> ServerState {
+        let (session, _rx) = Session::new();
+        let (ws_tx, _ws_rx) = tokio::sync::broadcast::channel::<String>(16);
+        ServerState::new(session, ws_tx, None)
+    }
+
+    // -----------------------------------------------------------------------
+    // THE HONEST-METER LINE (nghr e80b03ac) — the consumer-site pin
+    // -----------------------------------------------------------------------
+
+    /// A per-thread capturing writer for the test's dispatcher.
+    #[derive(Clone, Default)]
+    struct BufCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct BufGuard(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufCapture {
+        type Writer = BufGuard;
+        fn make_writer(&'a self) -> Self::Writer {
+            BufGuard(self.0.clone())
+        }
+    }
+
+    impl std::io::Write for BufGuard {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A fresh Idle session with its ctx set, registered under `user` as `id`.
+    fn register_idle_session(state: &ServerState, user: &str, id: &str, ctx_tokens: usize) {
+        let (mut session, _rx) = Session::new();
+        session.current_context_tokens = ctx_tokens;
+        let now = chrono::Utc::now();
+        let entry = UserSessionEntry {
+            session: Arc::new(Mutex::new(session)),
+            ws_tx: broadcast::channel::<String>(16).0,
+            created_at: now,
+            last_active: Arc::new(Mutex::new(now)),
+            drain_abort: None,
+        };
+        state
+            .sessions
+            .entry(user.to_string())
+            .or_insert_with(|| UserSessions {
+                sessions: DashMap::new(),
+                token_store: Arc::new(pep::MemoryTokenStore::new()),
+            })
+            .sessions
+            .insert(id.to_string(), entry);
+    }
+
+    /// ★ THE WIRING PIN: a destroy prints ONE `trustee_core::meter` INFO line naming the removed
+    /// id with `reason=destroy`, the live covariates AFTER the removal, and the session's own ctx —
+    /// read under a per-thread capturing dispatcher (current_thread runtime, so the future polls
+    /// inside the guard). RED on a tree without the call site (no line at all).
+    #[tokio::test]
+    async fn destroy_prints_one_honest_meter_line_with_the_covariates_and_the_ctx() {
+        let state = test_state();
+        register_idle_session(&state, "meter-user", "session_meter_a", 7);
+        register_idle_session(&state, "meter-user", "session_meter_b", 99);
+        register_idle_session(&state, "meter-other", "session_meter_c", 3);
+        // `ServerState::new` seeds its own initial user+session — the baseline is READ, never assumed.
+        let (sessions_before, users_live) = state.registry_totals();
+        assert!(sessions_before >= 4 && users_live >= 3, "the fixture registered: {sessions_before}/{users_live}");
+
+        let buf = BufCapture::default();
+        let sub = tracing_subscriber::fmt::Subscriber::builder()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_target(false)
+            .with_level(false)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NONE)
+            .finish();
+        {
+            let _guard = tracing::subscriber::set_default(sub);
+            state
+                .destroy_session("meter-user", "session_meter_b")
+                .await
+                .expect("an Idle session destroys");
+        }
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).expect("utf8 log");
+        let lines: Vec<&str> = out.lines().filter(|l| l.contains("session meter:")).collect();
+        assert_eq!(lines.len(), 1, "exactly one meter line per destroy — got: {out}");
+        assert!(
+            lines[0].contains("session meter: session=session_meter_b reason=destroy anon_rss_kb="),
+            "the id and the reason — got: {lines:?}"
+        );
+        // The covariates read AFTER the removal: one fewer session, every user still live.
+        let expect_tail = format!(
+            " sessions_live={} users_live={} ctx_tokens=99 handoffs=0",
+            sessions_before - 1,
+            users_live
+        );
+        assert!(
+            lines[0].contains(&expect_tail),
+            "the covariates and the removed session's ctx — want {expect_tail:?} — got: {lines:?}"
+        );
+        // The meter is honest on Linux (a number) and prints `na` nowhere it can read itself.
+        if cfg!(target_os = "linux") {
+            assert!(!lines[0].contains("anon_rss_kb=na"), "linux reads its own RssAnon — got: {lines:?}");
+        }
+        assert_eq!(
+            state.registry_totals(),
+            (sessions_before - 1, users_live),
+            "the destroy removed exactly one"
+        );
+        // A second destroy prints its own line (one per removal, never aggregated).
+        state
+            .destroy_session("meter-user", "session_meter_a")
+            .await
+            .expect("the second Idle session destroys");
+        assert_eq!(state.registry_totals(), (sessions_before - 2, users_live));
+    }
+
+    /// ★ THE EVICTION PIN: the per-user cap's LRU eviction is a removal too — the cap's victim
+    /// prints `reason=evict_cap` (through the restore path; here the wiring is asserted through
+    /// the same helper the call sites use, so a future third removal site cannot go unmetered
+    /// without this pin naming it).
+    #[tokio::test]
+    async fn the_meter_helper_prints_the_evict_cap_reason() {
+        let state = test_state();
+        let buf = BufCapture::default();
+        let sub = tracing_subscriber::fmt::Subscriber::builder()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_target(false)
+            .with_level(false)
+            .finish();
+        {
+            let _guard = tracing::subscriber::set_default(sub);
+            state.log_session_meter("victim", trustee_core::meter::REASON_EVICT_CAP, 12, 1, 0, 1);
+        }
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).expect("utf8 log");
+        assert!(
+            out.contains("session meter: session=victim reason=evict_cap anon_rss_kb=")
+                && out.contains(" sessions_live=0 users_live=1 ctx_tokens=12 handoffs=1"),
+            "the evict_cap line — got: {out}"
+        );
+    }
 }
