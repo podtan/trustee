@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.23.33] - 2026-12-30
+
+### Added
+
+- **The anchored WARN at a failed first turn (CPO RULING ADD605's legibility candidate — rahnama's carried (1); thq 0.15.25's brief, nghr 913b429b)** — a first turn that RAN and failed is journal-LOUD at the engine: ONE WARN per failed first turn at the settle (trustee-core `session.rs` `settle_first_turn`, the `WorkflowError`/cancel arms): `first turn failed: session <id> (agent <name>, name <session_name>) — the engine wrote first_turn=failed: <reason verbatim>`. The W369 field (17 of 19 natural first turns dead on the provider's 429 across four engines) left NO engine line — abk's three streaming retries sit below the INFO/WARN floor and thq's fate read ~18 min later was the only trace. The COMPLETE settle stays silent; the fate's READING stays thq's (the first-turn law's ladder); the prep-timeout and restart writers' own lines are untouched. The pin RED first on the cure-absent tree (the capture empty) → GREEN; tracing-subscriber is a dev-dependency of trustee-core (test-only).
+
+- trustee-core 0.8.16 → 0.8.17, trustee-api 0.20.25 → 0.20.26, root 0.23.32 → 0.23.33. tui/web/upgrade unchanged (the tui's `0.8.11` caret on core is satisfied).
+
 ## [0.23.32] - 2026-12-30
 
 ### Added

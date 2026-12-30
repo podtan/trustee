@@ -325,6 +325,27 @@ impl Session {
         if self.first_turn == Some(FirstTurn::Running) {
             self.first_turn = Some(to(reason));
             self.clear_first_turn_marker();
+            // THE ANCHORED WARN (CPO RULING ADD605's legibility candidate —
+            // thq 0.15.25's brief): a first turn that RAN and failed is
+            // journal-LOUD at the engine. The W369 class — 17 of 19 natural
+            // first turns dead on the provider's 429 — left NO engine line:
+            // abk's three streaming retries sit below the INFO/WARN floor, and
+            // thq's fate read ~18 min later was the only trace ("a computed
+            // reason that is not logged is the silent class this stack has
+            // paid for twice"). ONE WARN per failed first turn: the session ·
+            // its name (the reconciler's trigger + profile) · the agent · the
+            // reason verbatim (the provider's status rides it). The fate's
+            // READING stays thq's (the ladder); this is the engine's own
+            // record of what it wrote. The Complete settle stays silent.
+            if matches!(self.first_turn, Some(FirstTurn::Failed { .. })) {
+                tracing::warn!(
+                    "first turn failed: session {} (agent {}, name {}) — the engine wrote first_turn=failed: {}",
+                    self.session_id.as_deref().unwrap_or("<no id>"),
+                    self.agent_name,
+                    self.session_name.as_deref().unwrap_or("<unnamed>"),
+                    reason
+                );
+            }
         }
     }
 
@@ -1867,5 +1888,102 @@ mod ruling_k_first_turn_tests {
         s.handle_workflow_message(TuiMessage::WorkflowCompleted);
         assert!(!marker.exists(), "the end clears the in-flight marker");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod first_turn_warn_tests {
+    use super::*;
+
+    /// The capture (trustee-api's meter_tests pattern): a per-thread
+    /// subscriber over a shared buffer.
+    #[derive(Clone, Default)]
+    struct BufCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct BufGuard(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufCapture {
+        type Writer = BufGuard;
+        fn make_writer(&'a self) -> Self::Writer {
+            BufGuard(self.0.clone())
+        }
+    }
+
+    impl std::io::Write for BufGuard {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Run `run` under a per-thread INFO subscriber writing to a buffer;
+    /// return the captured text.
+    fn run_captured(run: impl FnOnce()) -> String {
+        let buf = BufCapture::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::with_default(sub, run);
+        let bytes = buf.0.lock().unwrap().clone();
+        String::from_utf8(bytes).expect("utf8")
+    }
+
+    /// THE ANCHORED WARN (CPO RULING ADD605's legibility candidate — rahnama's
+    /// carried (1), thq 0.15.25's brief): a first turn that RAN and failed is
+    /// journal-LOUD at the engine. The W369 class — 17 of 19 natural first turns
+    /// dead on the provider's 429 — left NO engine line (abk's three streaming
+    /// retries sit below the INFO/WARN floor); thq's fate read ~18 min later was
+    /// the only trace ("a computed reason that is not logged is the silent
+    /// class this stack has paid for twice"). ONE WARN per failed first turn:
+    /// the session · its name (the reconciler's trigger + profile) · the agent
+    /// · the reason verbatim (the provider's status rides it). The fate's
+    /// READING stays thq's (the ladder); this is the engine's own record of
+    /// what it wrote. The Complete settle stays silent. RED on the tree
+    /// without the cure: the captured output carries no WARN.
+    #[test]
+    fn ruling_add605_a_failed_first_turn_settle_is_journal_loud_with_session_name_agent_and_reason() {
+        let (mut s, _rx) = Session::new();
+        s.session_id = Some("session_2026_12_30_10_47_02c44968".into());
+        s.session_name = Some("reconciler — 78398674 — standing-start".into());
+        s.agent_name = "Ravand".into();
+        s.first_turn = Some(FirstTurn::Running);
+        let reason = "Streaming workflow failed: Streaming failed after 3 retries: API error 429: Rate limited (429)";
+        let out = run_captured(|| {
+            s.handle_workflow_message(TuiMessage::WorkflowError(reason.to_string()));
+        });
+        assert_eq!(
+            s.first_turn,
+            Some(FirstTurn::Failed { reason: reason.to_string() }),
+            "the settle itself is unchanged"
+        );
+        assert!(
+            out.contains("WARN"),
+            "no WARN line at the failed first turn — the W369 silent class (ADD605's legibility candidate): {out:?}"
+        );
+        for needle in [
+            "session_2026_12_30_10_47_02c44968",
+            "78398674",
+            "Ravand",
+            "API error 429: Rate limited (429)",
+            "first_turn=failed",
+        ] {
+            assert!(out.contains(needle), "the WARN must name {needle:?}: {out:?}");
+        }
+
+        // The Complete settle stays silent — a converged first turn is no event.
+        let (mut s2, _rx2) = Session::new();
+        s2.session_id = Some("session_ok".into());
+        s2.first_turn = Some(FirstTurn::Running);
+        let out2 = run_captured(|| {
+            s2.handle_workflow_message(TuiMessage::WorkflowCompleted);
+        });
+        assert_eq!(s2.first_turn, Some(FirstTurn::Complete));
+        assert!(
+            !out2.contains("first turn failed"),
+            "a COMPLETE first turn must not read as a failure: {out2:?}"
+        );
     }
 }
