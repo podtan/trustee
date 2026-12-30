@@ -14,6 +14,12 @@
 //!
 //! A SHED MUST BE LEGIBLE AFTER THE FACT FROM THE SESSION's OWN RECORD (the CPO's line): the
 //! bound's build, when it comes, writes its fate beside these same fields on the session's last line.
+//!
+//! ADD614 (the CPO's reading of the fields, 2026-12-30): the line also names THE BAR THE NUMBER IS
+//! MEASURED AGAINST — `bound_kb=<the bound in force|na>` — because a ledger line that says "anon
+//! 352444 tripped" without the bound it tripped is reconstructed, not read: the bound lives in config
+//! and config moves. `na` when no bound is in force (never a zero); the token `memory_shed` is the
+//! reason the bound's build will write, in the enum from the day the field exists.
 
 /// Parse `RssAnon:` (in kB) out of a `/proc/<pid>/status` text.
 ///
@@ -38,11 +44,13 @@ pub fn proc_rss_anon_kb() -> Option<u64> {
 /// The honest-meter line, as one string (pure; the pins read it verbatim).
 ///
 /// `sessions_live`/`users_live` are counted AFTER the removal — the covariate at the destroy instant.
+/// `bound_kb` is the engine-level bound IN FORCE at that instant (ADD614) — `None` renders `na`.
 #[allow(clippy::too_many_arguments)]
 pub fn session_meter_line(
     session_id: &str,
     reason: &str,
     anon_rss_kb: Option<u64>,
+    bound_kb: Option<u64>,
     sessions_live: usize,
     users_live: usize,
     ctx_tokens: usize,
@@ -52,16 +60,23 @@ pub fn session_meter_line(
         Some(kb) => kb.to_string(),
         None => "na".to_string(),
     };
+    let bound = match bound_kb {
+        Some(kb) => kb.to_string(),
+        None => "na".to_string(),
+    };
     format!(
-        "session meter: session={session_id} reason={reason} anon_rss_kb={anon} \
+        "session meter: session={session_id} reason={reason} anon_rss_kb={anon} bound_kb={bound} \
          sessions_live={sessions_live} users_live={users_live} ctx_tokens={ctx_tokens} \
          handoffs={handoffs}"
     )
 }
 
-/// The wire labels for the two removal sites.
+/// The wire labels for the removal sites: the two that exist (`destroy`, the per-user cap's
+/// `evict_cap`) and the one the bound's build will write (ADD613 (b) / ADD614: a shed that logged
+/// itself as a destroy would be a lying fate, one field over).
 pub const REASON_DESTROY: &str = "destroy";
 pub const REASON_EVICT_CAP: &str = "evict_cap";
+pub const REASON_MEMORY_SHED: &str = "memory_shed";
 
 #[cfg(test)]
 mod tests {
@@ -86,16 +101,31 @@ mod tests {
 
     #[test]
     fn the_line_carries_every_field_and_na_for_an_unreadable_meter() {
-        let line = session_meter_line("session_2026_12_29_22_25_416ab3dc", REASON_DESTROY, Some(352_444), 0, 0, 12_345, 2);
+        let line = session_meter_line("session_2026_12_29_22_25_416ab3dc", REASON_DESTROY, Some(352_444), None, 0, 0, 12_345, 2);
         assert_eq!(
             line,
-            "session meter: session=session_2026_12_29_22_25_416ab3dc reason=destroy anon_rss_kb=352444 sessions_live=0 users_live=0 ctx_tokens=12345 handoffs=2"
+            "session meter: session=session_2026_12_29_22_25_416ab3dc reason=destroy anon_rss_kb=352444 bound_kb=na sessions_live=0 users_live=0 ctx_tokens=12345 handoffs=2"
         );
-        let evict = session_meter_line("s", REASON_EVICT_CAP, None, 3, 1, 0, 0);
+        let evict = session_meter_line("s", REASON_EVICT_CAP, None, None, 3, 1, 0, 0);
         assert_eq!(
             evict,
-            "session meter: session=s reason=evict_cap anon_rss_kb=na sessions_live=3 users_live=1 ctx_tokens=0 handoffs=0"
+            "session meter: session=s reason=evict_cap anon_rss_kb=na bound_kb=na sessions_live=3 users_live=1 ctx_tokens=0 handoffs=0"
         );
+    }
+
+    /// ★ ADD614: the bar the number is measured against is ON the line — the bound in force renders
+    /// as its kB, and no bound in force renders `na` (never a zero: a zero bar would read as "trips
+    /// on everything"). The shed's own reason token is in the enum from the day the field exists.
+    #[test]
+    fn the_line_names_the_bound_in_force_and_never_a_zero_bar() {
+        let line = session_meter_line("s", REASON_MEMORY_SHED, Some(1_048_576), Some(1_048_576), 7, 3, 42, 1);
+        assert_eq!(
+            line,
+            "session meter: session=s reason=memory_shed anon_rss_kb=1048576 bound_kb=1048576 sessions_live=7 users_live=3 ctx_tokens=42 handoffs=1"
+        );
+        assert!(line.contains(" bound_kb=1048576 sessions_live="), "the bar sits beside its number — got: {line}");
+        assert!(session_meter_line("s", REASON_DESTROY, Some(1), Some(0), 0, 0, 0, 0).contains(" bound_kb=0 "), "a configured zero is a number, rendered as written");
+        assert_eq!(REASON_MEMORY_SHED, "memory_shed");
     }
 
     #[test]

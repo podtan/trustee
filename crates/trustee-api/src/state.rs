@@ -442,6 +442,12 @@ pub struct ServerState {
     /// Whether per-user config overlays may override the `[llm]` section.
     /// Default: `false` — overlays are limited to `[mcp]`.
     pub allow_llm_overlay: bool,
+    /// ADD614 / nghr e80b03ac: the engine-level anonymous-RSS bound IN FORCE, in kB — the bar the
+    /// honest-meter line names beside the number it measured (`bound_kb=`). `None` = no bound in
+    /// force (the default and the ONLY value until the bound's build, ADD613 (b), lands together with
+    /// its config read: the number and its enforcement arrive in one ship, so the line can never
+    /// claim a bar the engine is not holding). Data, not code: the bound's build parses it from config.
+    pub memory_shed_bound_kb: Option<u64>,
     /// Per-user McpToolLoader cache (16C), keyed by user hash (never the raw key).
     pub mcp_loaders: Arc<DashMap<String, McpLoaderEntry>>,
     /// Single-flight build locks per user hash (16C).
@@ -515,6 +521,7 @@ impl ServerState {
             prep_timeout: std::time::Duration::from_secs(PREP_TIMEOUT_DEFAULT_SECS),
             max_sessions_per_user: 4,
             allow_llm_overlay: false,
+            memory_shed_bound_kb: None,
             mcp_loaders: Arc::new(DashMap::new()),
             mcp_build_locks: Arc::new(DashMap::new()),
             thq_dispatch: Arc::new(DashMap::new()),
@@ -588,6 +595,14 @@ impl ServerState {
     /// Default: `false` (overlays limited to `[mcp]`).
     pub fn with_allow_llm_overlay(mut self, allow: bool) -> Self {
         self.allow_llm_overlay = allow;
+        self
+    }
+
+    /// ADD614: set the engine-level bound in force that the honest-meter line names (`bound_kb=`).
+    /// `None` (the default) renders `na`. The bound's build (ADD613 (b)) owns the config read that
+    /// fills this — until then the only honest value is `None`.
+    pub fn with_memory_shed_bound_kb(mut self, bound_kb: Option<u64>) -> Self {
+        self.memory_shed_bound_kb = bound_kb;
         self
     }
 
@@ -1285,6 +1300,7 @@ impl ServerState {
                 session_id,
                 reason,
                 anon_rss_kb,
+                self.memory_shed_bound_kb,
                 sessions_live,
                 users_live,
                 ctx_tokens,
@@ -2692,11 +2708,15 @@ mod mcp_loader_cache_tests {
             "surfaces the parse error: {err}"
         );
 
-        let entry = state
+        // Read the flag and DROP the shard guard BEFORE the re-entrant cache call below: a `Ref`
+        // held across a second access to the same DashMap is the parking_lot read-while-read
+        // deadlock class (a waiting writer turns the next read into a self-wait). W367: this
+        // test hung the full gate once at 0% CPU; the mechanism unproven — the hazard removed.
+        let poisoned = state
             .mcp_loaders
             .get(&trustee_core::user_hash(&bad.key))
-            .unwrap();
-        assert!(entry.degraded.is_some(), "poison entry recorded");
+            .is_some_and(|e| e.degraded.is_some());
+        assert!(poisoned, "poison entry recorded");
 
         // Within backoff: fast-fail again (cached error).
         let err2 = match state.get_or_build_mcp_loader(&bad.key, &ts).await {
@@ -3158,6 +3178,11 @@ mod meter_tests {
             lines[0].contains("session meter: session=session_meter_b reason=destroy anon_rss_kb="),
             "the id and the reason — got: {lines:?}"
         );
+        // ADD614: the default state holds no bound — the line names `na`, never a zero bar.
+        assert!(
+            lines[0].contains(" bound_kb=na sessions_live="),
+            "the default bound in force is na — got: {lines:?}"
+        );
         // The covariates read AFTER the removal: one fewer session, every user still live.
         let expect_tail = format!(
             " sessions_live={} users_live={} ctx_tokens=99 handoffs=0",
@@ -3206,8 +3231,72 @@ mod meter_tests {
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).expect("utf8 log");
         assert!(
             out.contains("session meter: session=victim reason=evict_cap anon_rss_kb=")
-                && out.contains(" sessions_live=0 users_live=1 ctx_tokens=12 handoffs=1"),
+                && out.contains(" bound_kb=na sessions_live=0 users_live=1 ctx_tokens=12 handoffs=1"),
             "the evict_cap line — got: {out}"
+        );
+    }
+
+    /// ★ ADD614 THE WIRING PIN: the bound IN FORCE on the state reaches the line through BOTH removal
+    /// sites' shared helper — a state built `with_memory_shed_bound_kb(Some(kb))` prints `bound_kb=kb`
+    /// on its destroy, and the default state prints `na`. RED when the helper reads anything but the
+    /// state's own field (a hard-wired `None` would name no bar on a bound engine — a line that says
+    /// "tripped" against an unnamed bar is reconstructed, not read).
+    #[tokio::test]
+    async fn the_meter_line_names_the_bound_in_force_from_the_state() {
+        let bound = 1_048_576_u64;
+        let state = test_state().with_memory_shed_bound_kb(Some(bound));
+        register_idle_session(&state, "bound-user", "session_bound", 5);
+        let buf = BufCapture::default();
+        let sub = tracing_subscriber::fmt::Subscriber::builder()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_target(false)
+            .with_level(false)
+            .finish();
+        {
+            let _guard = tracing::subscriber::set_default(sub);
+            state
+                .destroy_session("bound-user", "session_bound")
+                .await
+                .expect("an Idle session destroys");
+            // The eviction site's helper, with the same state.
+            state.log_session_meter("victim", trustee_core::meter::REASON_EVICT_CAP, 1, 0, 0, 1);
+        }
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).expect("utf8 log");
+        let lines: Vec<&str> = out.lines().filter(|l| l.contains("session meter:")).collect();
+        assert_eq!(lines.len(), 2, "one line per removal — got: {out}");
+        assert!(
+            lines[0].contains("session meter: session=session_bound reason=destroy anon_rss_kb="),
+            "the destroy line — got: {lines:?}"
+        );
+        assert!(
+            lines[0].contains(&format!(" bound_kb={bound} sessions_live=")),
+            "the bound in force is ON the destroy line — want bound_kb={bound} — got: {lines:?}"
+        );
+        assert!(
+            lines[1].contains(&format!("session=victim reason=evict_cap anon_rss_kb="))
+                && lines[1].contains(&format!(" bound_kb={bound} sessions_live=0 users_live=")),
+            "the bound in force is ON the evict line — got: {lines:?}"
+        );
+        // The default state names no bar: `na`, never the bound another state holds.
+        let bare = test_state();
+        assert!(bare.memory_shed_bound_kb.is_none());
+        let buf2 = BufCapture::default();
+        let sub2 = tracing_subscriber::fmt::Subscriber::builder()
+            .with_writer(buf2.clone())
+            .with_ansi(false)
+            .with_target(false)
+            .with_level(false)
+            .finish();
+        {
+            let _guard = tracing::subscriber::set_default(sub2);
+            bare.log_session_meter("victim", trustee_core::meter::REASON_MEMORY_SHED, 1, 0, 0, 1);
+        }
+        let out2 = String::from_utf8(buf2.0.lock().unwrap().clone()).expect("utf8 log");
+        assert!(
+            out2.contains("session=victim reason=memory_shed anon_rss_kb=")
+                && out2.contains(" bound_kb=na sessions_live=0 users_live=1 ctx_tokens=1 handoffs=0"),
+            "the default state's line names na — got: {out2}"
         );
     }
 }
