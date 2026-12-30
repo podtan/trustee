@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.23.32] - 2026-12-30
+
+### Added
+
+- **The honest-meter line names its bar (nghr e80b03ac, ADD614; the CPO's ADD615)** — the `session meter:` line (0.23.31) gains `bound_kb=<the bound in force|na>` between `anon_rss_kb` and `sessions_live`, and `REASON_MEMORY_SHED = "memory_shed"` joins the reason enum (unused until the engine-level bound lands). The value is the engine state's own `memory_shed_bound_kb` (`ServerState`, default `None`, `with_memory_shed_bound_kb`) — **no config key** until the bound's enforcement ships together with its config read (number-and-enforcement in one ship; `na` and never a zero). Gate 237/0/0 ×3; pins RED first both ways (the rendering; the None-hard-wired helper as the negative control).
+
+- trustee-api 0.20.24 → 0.20.25, trustee-core 0.8.15 → 0.8.16, root 0.23.31 → 0.23.32. tui/web/upgrade unchanged (the tui's `0.8.11` caret on core is satisfied).
+
+## [0.23.31] - 2026-12-29
+
+### Added
+
+- **The honest-meter line (nghr e80b03ac's first deliverable; the CPO's ADD613 "instrument first")** — ONE INFO line per live-session removal at both sites (`destroy_session` and the per-user cap's LRU eviction): `session meter: session=<id> reason=destroy|evict_cap anon_rss_kb=<RssAnon|na> sessions_live=<N> users_live=<N> ctx_tokens=<N> handoffs=<N>` — the process's anonymous RSS (`/proc/self/status` RssAnon; never the cgroup's page-cache peak; `na` when unreadable), the live covariates read before any registry guard (a DashMap read-while-read on a held shard can deadlock), the removed session's context size and handoffs captured under the lock the sites already take. New `trustee-core::meter` (parse_rss_anon_kb · proc_rss_anon_kb · session_meter_line · REASON_*); always on, no knob. Gate 235/0/0 ×3; pins RED first both ways.
+
+- trustee-core 0.8.14 → 0.8.15, trustee-api 0.20.23 → 0.20.24, root 0.23.30 → 0.23.31.
+
+### Note
+
+- This file was unkept from 0.23.13 through 0.23.30 (the entry below is the last before these two) — the catch-up is owed as its own docs pass and is named here rather than reconstructed from memory.
+
 ## [0.23.12] - 2026-11-03
 
 ### Fixed
