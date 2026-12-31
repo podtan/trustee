@@ -429,6 +429,15 @@ pub struct ServerState {
     /// Global concurrency limiter — limits the number of simultaneous workflows
     /// across all users. Default: 8 concurrent workflows.
     pub workflow_semaphore: Arc<tokio::sync::Semaphore>,
+    /// CPO RULING ADD619 (2) — the wire leg (nghr 175bbe1d): the semaphore's
+    /// CAPACITY, published beside its free count on the live listing's
+    /// envelope as `{permits_max, permits_free}` — the ONE surface thq reads
+    /// (the health JSON stays `{status, version}`). tokio's `Semaphore` has no
+    /// public total accessor, so the number lives here, written where the
+    /// semaphore is built (the default and `with_max_concurrent_workflows`).
+    /// A reader that sees no field paces NOTHING (an engine older than this
+    /// tag = "capacity unknown" → thq arms as today).
+    pub workflow_permits_max: usize,
     /// RULING K / ADD569-570 + ADD570: the async arm's ENGINE-OWNED prep
     /// deadline — a prep (mint → semaphore → loader → spawn) that has not
     /// reached `running` within this window writes `first_turn = failed,
@@ -471,6 +480,27 @@ pub struct ServerState {
 
 /// ADD570 — the async arm's prep deadline defaults (data, overridable at boot).
 pub const PREP_TIMEOUT_DEFAULT_SECS: u64 = 900;
+/// The workflow semaphore's default capacity (8 concurrent workflows).
+pub const DEFAULT_WORKFLOW_PERMITS: usize = 8;
+/// CPO RULING ADD619 (2) — A CAPACITY WAIT IS NOT A START FAILURE (nghr
+/// 175bbe1d): when the prep deadline fires while the prep is STILL WAITING
+/// on the workflow permit, the engine knows WHERE it waited and says so —
+/// the reason becomes `prep timeout` + this suffix. The reconciler reads the
+/// suffix as the QUEUED class (re-arm at the next lattice seat, no hold, no
+/// G1); the plain `prep timeout` stays the HUNG prep (start-failed + G1).
+pub const PREP_TIMEOUT_QUEUED_SUFFIX: &str = " — queued for a permit";
+/// The queued form of the prep-timeout reason, verbatim.
+pub fn prep_timeout_reason(permit_acquired: bool) -> String {
+    if permit_acquired {
+        "prep timeout".to_string()
+    } else {
+        format!("prep timeout{PREP_TIMEOUT_QUEUED_SUFFIX}")
+    }
+}
+/// Does a `first_turn_reason` name the QUEUED prep-timeout class?
+pub fn is_prep_timeout_queued(reason: &str) -> bool {
+    reason.ends_with(PREP_TIMEOUT_QUEUED_SUFFIX)
+}
 /// ADD570 — the deadline's floor: never shorter than the ADD523 arm budget.
 pub const PREP_TIMEOUT_FLOOR_SECS: u64 = 180;
 
@@ -517,7 +547,8 @@ impl ServerState {
             config_toml: None,
             secrets: None,
             build_info: None,
-            workflow_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            workflow_semaphore: Arc::new(tokio::sync::Semaphore::new(DEFAULT_WORKFLOW_PERMITS)),
+            workflow_permits_max: DEFAULT_WORKFLOW_PERMITS,
             prep_timeout: std::time::Duration::from_secs(PREP_TIMEOUT_DEFAULT_SECS),
             max_sessions_per_user: 4,
             allow_llm_overlay: false,
@@ -582,6 +613,7 @@ impl ServerState {
 
     pub fn with_max_concurrent_workflows(mut self, max: usize) -> Self {
         self.workflow_semaphore = Arc::new(tokio::sync::Semaphore::new(max));
+        self.workflow_permits_max = max;
         self
     }
 
@@ -3298,5 +3330,27 @@ mod meter_tests {
                 && out2.contains(" bound_kb=na sessions_live=0 users_live=1 ctx_tokens=1 handoffs=0"),
             "the default state's line names na — got: {out2}"
         );
+    }
+}
+
+#[cfg(test)]
+mod add619_prep_reason_tests {
+    use super::*;
+
+    /// CPO RULING ADD619 (2) — the prep-timeout reason contract, BOTH ways:
+    /// the deadline still waiting on the permit → the QUEUED form (the
+    /// reconciler's capacity WAIT: re-arm, no hold, no G1); the permit
+    /// acquired → the plain HUNG form (start-failed + G1, the control).
+    #[test]
+    fn ruling_add619_the_prep_timeout_reason_splits_on_the_permit_and_the_reader_sees_it() {
+        let queued = prep_timeout_reason(false);
+        assert_eq!(queued, "prep timeout — queued for a permit");
+        assert!(is_prep_timeout_queued(&queued), "the queued form reads as queued");
+        let hung = prep_timeout_reason(true);
+        assert_eq!(hung, "prep timeout", "the hung prep keeps the verbatim ADD570 reason");
+        assert!(!is_prep_timeout_queued(&hung), "the control NEVER reads as queued");
+        // A session id can carry the words by accident; only the SUFFIX at the end is the class.
+        assert!(!is_prep_timeout_queued("prep timeout — queued for a permit later still"), "the suffix must end the reason");
+        assert!(!is_prep_timeout_queued("Cancelled by user"));
     }
 }

@@ -1926,7 +1926,17 @@ mod first_turn_warn_tests {
             .with_writer(buf.clone())
             .with_max_level(tracing::Level::INFO)
             .finish();
-        tracing::subscriber::with_default(sub, run);
+        tracing::subscriber::with_default(sub, || {
+            // ORDER-DEPENDENCE CURED (the CPO's ADD620 finding: this pin read
+            // RED once in six under the crate's full parallel run — the capture
+            // EMPTY — while green in isolation): a sibling test that settles a
+            // first turn with NO dispatcher registered lets the callsite
+            // registry cache Interest::never for the family; a thread-local
+            // default alone does not invalidate that cache. Rebuild it HERE,
+            // under the installed default, so this capture's callsites route.
+            tracing_core::callsite::rebuild_interest_cache();
+            run();
+        });
         let bytes = buf.0.lock().unwrap().clone();
         String::from_utf8(bytes).expect("utf8")
     }
@@ -1944,7 +1954,8 @@ mod first_turn_warn_tests {
     /// what it wrote. The Complete settle stays silent. RED on the tree
     /// without the cure: the captured output carries no WARN.
     #[test]
-    fn ruling_add605_a_failed_first_turn_settle_is_journal_loud_with_session_name_agent_and_reason() {
+    fn ruling_add605_a_failed_first_turn_settle_is_journal_loud_with_session_name_agent_and_reason()
+    {
         let (mut s, _rx) = Session::new();
         s.session_id = Some("session_2026_12_30_10_47_02c44968".into());
         s.session_name = Some("reconciler — 78398674 — standing-start".into());
@@ -1956,7 +1967,9 @@ mod first_turn_warn_tests {
         });
         assert_eq!(
             s.first_turn,
-            Some(FirstTurn::Failed { reason: reason.to_string() }),
+            Some(FirstTurn::Failed {
+                reason: reason.to_string()
+            }),
             "the settle itself is unchanged"
         );
         assert!(
@@ -1970,7 +1983,10 @@ mod first_turn_warn_tests {
             "API error 429: Rate limited (429)",
             "first_turn=failed",
         ] {
-            assert!(out.contains(needle), "the WARN must name {needle:?}: {out:?}");
+            assert!(
+                out.contains(needle),
+                "the WARN must name {needle:?}: {out:?}"
+            );
         }
 
         // The Complete settle stays silent — a converged first turn is no event.

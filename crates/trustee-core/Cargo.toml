@@ -1,6 +1,6 @@
 [package]
 name = "trustee-core"
-version = "0.8.17"
+version = "0.8.18"
 edition = "2021"
 description = "Core types, session state, and workflow logic for Trustee agent"
 license = "MIT OR Apache-2.0"
@@ -45,3 +45,7 @@ uuid = { version = "1.0", features = ["v4"] }
 # The first-turn WARN pin's per-thread capture (test-only; the shipped core
 # logs through `tracing` alone).
 tracing-subscriber = { version = "0.3", features = ["fmt", "registry"] }
+# ADD620 (the CPO's finding): the per-thread capture must rebuild the callsite
+# interest cache after installing its default — a sibling test's no-dispatcher
+# settle caches Interest::never for the family (order-dependent RED, 1 in 6).
+tracing-core = "0.1"

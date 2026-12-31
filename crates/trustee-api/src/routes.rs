@@ -810,7 +810,15 @@ pub async fn list_live_sessions(
 
     let items = state.list_sessions(&user_key).await;
 
-    let resp = Json(serde_json::json!({ "sessions": items }));
+    // CPO RULING ADD619 (2) — THE WIRE LEG (nghr 175bbe1d): the workflow
+    // semaphore's capacity beside its free count, on the ONE surface the
+    // reconciler already reads every cycle (the health JSON stays
+    // `{status, version}`). A reader that finds no field paces NOTHING.
+    let resp = Json(serde_json::json!({
+        "sessions": items,
+        "permits_max": state.workflow_permits_max,
+        "permits_free": state.workflow_semaphore.available_permits(),
+    }));
     Ok(with_rolling_cookie(resp.into_response(), cookie))
 }
 
@@ -1916,12 +1924,19 @@ fn spawn_async_prep(
     // task-local lives, and move the RESOLVED key into the task.
     let user_key = crate::state::effective_user_key(&user_key);
 
+    // CPO RULING ADD619 (2): the deadline must know WHERE the prep waited when
+    // it fires — on the workflow permit (a CAPACITY WAIT, ruled not a start
+    // failure) or past it (a hung loader/spawn). The prep sets this the
+    // instant the permit is acquired; the deadline reads it at the deadline.
+    let permit_acquired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
     // THE ENGINE-OWNED PREP DEADLINE (ADD570).
     {
         let session_arc = session_arc.clone();
         let ws_tx = ws_tx.clone();
         let live_key = live_key.clone();
         let agent_name = agent_name.clone();
+        let permit_acquired = permit_acquired.clone();
         tokio::spawn(async move {
             tokio::time::sleep(prep_timeout).await;
             let mut s = session_arc.lock().await;
@@ -1930,22 +1945,23 @@ fn spawn_async_prep(
                 // the deadline has nothing to say.
                 return;
             }
-            s.first_turn = Some(FirstTurn::Failed {
-                reason: PREP_TIMEOUT_REASON.to_string(),
-            });
+            let acquired = permit_acquired.load(std::sync::atomic::Ordering::SeqCst);
+            let reason = crate::state::prep_timeout_reason(acquired);
+            s.first_turn = Some(FirstTurn::Failed { reason: reason.clone() });
             s.input.clear();
             s.input_images.clear();
             s.input_text_files.clear();
             drop(s);
             tracing::warn!(
-                "async arm: session {live_key} (agent {agent_name}) — PREP TIMEOUT after {}s: the prep (mint → semaphore → loader → spawn) never reached running — first_turn=failed, reason \"{PREP_TIMEOUT_REASON}\"; prep abandoned, the Idle shell is left for the reconciler's §3 FAILED leg (ADD570)",
-                prep_timeout.as_secs()
+                "async arm: session {live_key} (agent {agent_name}) — PREP TIMEOUT after {}s: the prep (mint → semaphore → loader → spawn) never reached running — first_turn=failed, reason \"{reason}\" ({}); prep abandoned, the Idle shell is left for the reconciler's §3 FAILED leg (ADD570; ADD619 (2): a capacity wait is not a start failure)",
+                prep_timeout.as_secs(),
+                if acquired { "the permit WAS acquired — a hung loader/spawn" } else { "STILL WAITING on the workflow permit — a capacity wait" }
             );
             let _ = ws_tx.send(
                 serde_json::json!({
                     "type": "FirstTurn",
                     "state": "failed",
-                    "reason": PREP_TIMEOUT_REASON,
+                    "reason": reason,
                 })
                 .to_string(),
             );
@@ -1996,6 +2012,7 @@ fn spawn_async_prep(
             }
         };
         let t_permit = std::time::Instant::now();
+        permit_acquired.store(true, std::sync::atomic::Ordering::SeqCst);
         tracing::info!(
             "async arm prep: session {live_key} — permit acquired +{}ms (queue {})",
             t_permit.duration_since(t_mint).as_millis(),
@@ -2890,11 +2907,62 @@ mod model_override_tests {
         );
     }
 
+    /// CPO RULING ADD619 (2) — THE WIRE LEG (nghr 175bbe1d): the live listing's
+    /// envelope carries the workflow semaphore's capacity beside its free
+    /// count — `{permits_max, permits_free}` on the ONE surface thq reads
+    /// (the health JSON stays `{status, version}`). RED on the tree without
+    /// the cure: the envelope carries the two keys nowhere.
+    #[tokio::test]
+    async fn ruling_add619_the_live_listing_publishes_permits_max_and_free_on_its_envelope() {
+        let state = fresh_state_with_config().with_max_concurrent_workflows(8);
+        let user = TempUser::new("add619-listing");
+        let _sid = state.create_session(&user.key, None, None).await.expect("create session");
+        let resp = list_live_sessions(
+            axum::extract::State(state.clone()),
+            axum::http::HeaderMap::new(),
+        )
+        .await
+        .expect("the live listing answers");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(v["permits_max"], 8, "the envelope names the semaphore's capacity: {v}");
+        assert_eq!(v["permits_free"], 8, "a fresh state holds every permit free: {v}");
+        assert!(v["sessions"].is_array(), "the listing itself is unchanged: {v}");
+
+        // A permit taken is a permit not free — the number is the semaphore's own.
+        let _permit = state
+            .workflow_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("acquire");
+        let resp = list_live_sessions(
+            axum::extract::State(state.clone()),
+            axum::http::HeaderMap::new(),
+        )
+        .await
+        .expect("the live listing answers");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(v["permits_free"], 7, "one permit held → 7 free: {v}");
+        assert_eq!(v["permits_max"], 8, "the capacity does not move with use: {v}");
+    }
+
     /// ADD570 (fixture b′, the engine leg): a prep that never reaches `running`
     /// inside the deadline is a FAILURE by the engine's own hand —
     /// `first_turn = failed "prep timeout"`, inputs cleared, the Idle shell
     /// left for the reconciler's §3 leg; the late prep STANDS DOWN and
     /// releases its permit (no zombie, no second spawn).
+    /// CPO RULING ADD619 (2): this saturated fixture IS the queued class — the
+    /// deadline fires while the prep still waits on the permit, so the reason
+    /// carries the queued suffix (`prep timeout — queued for a permit`); the
+    /// reconciler reads it as a capacity WAIT, never a start failure. RED on
+    /// the tree without the split: the plain `prep timeout` (the pin's form
+    /// moved with the cure; the control is the reason contract's own pin).
     #[tokio::test]
     async fn ruling_k_prep_deadline_writes_failed_and_the_late_prep_stands_down() {
         let state = fresh_state_with_config()
@@ -2912,13 +2980,13 @@ mod model_override_tests {
 
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let (ft, ws, input) = rk_state(&state, &user, &sid).await;
-        assert_eq!(ft, Some(FirstTurn::Failed { reason: "prep timeout".into() }));
+        assert_eq!(ft, Some(FirstTurn::Failed { reason: "prep timeout — queued for a permit".into() }), "ADD619 (2): the deadline fired while queued on the permit — the reason names the WAIT");
         assert_eq!(ws, trustee_core::types::WorkflowState::Idle);
         assert!(input.is_empty(), "the pending inputs are cleared with the prep");
 
         let item = rk_item(&state, &user, &sid).await;
         assert_eq!(item.first_turn.as_deref(), Some("failed"));
-        assert_eq!(item.first_turn_reason.as_deref(), Some("prep timeout"));
+        assert_eq!(item.first_turn_reason.as_deref(), Some("prep timeout — queued for a permit"), "the live listing carries the split verbatim — the reconciler reads THIS");
         assert_eq!(item.workflow_state, "Idle");
 
         // The permit frees LATER: the waiting prep must not spawn into the settled session.
@@ -2926,7 +2994,7 @@ mod model_override_tests {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let (ft, ws, _) = rk_state(&state, &user, &sid).await;
         assert_eq!(ws, trustee_core::types::WorkflowState::Idle, "nothing spawned");
-        assert_eq!(ft, Some(FirstTurn::Failed { reason: "prep timeout".into() }), "the verdict stands");
+        assert_eq!(ft, Some(FirstTurn::Failed { reason: "prep timeout — queued for a permit".into() }), "the verdict stands");
         assert_eq!(state.workflow_semaphore.available_permits(), 1, "the stood-down prep released its permit");
         assert_eq!(state.list_sessions(&user.key).await.len(), 1, "the shell stays for the §3 leg — the engine never destroys it");
     }

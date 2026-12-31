@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.23.34] - 2026-12-30
+
+### Added
+
+- **THE WIRE LEG of A CAPACITY WAIT IS NOT A START FAILURE (CPO RULING ADD619 (2); nghr 175bbe1d; the CPO's gate at the birth, ADD620)** — the live listing's envelope (`GET /api/v1/sessions/live`) gains `{permits_max, permits_free}` beside `sessions`: the workflow semaphore's capacity and its free count on the ONE surface the reconciler already reads every cycle (the health JSON stays `{status, version}`); the default capacity is a named constant (8) stored where the semaphore is built. A reader that finds no field paces NOTHING (an engine older than this tag = capacity unknown). ★ THE REASON SPLIT: the prep deadline (ADD570) now knows WHERE the prep waited — still waiting on the workflow permit → `prep timeout — queued for a permit` (a capacity WAIT — the reconciler re-arms at the next lattice seat, no hold, no G1); the permit acquired → the plain `prep timeout` (a hung loader/spawn: start-failed + G1, the control). Pins: the listing envelope (RED on the cure-absent tree — `left: Null / right: 8`) · the saturated ADD570 fixture moved to the queued form (RED on the cure-present tree) · the reason contract both ways (the suffix must END the reason; the cancel class never reads queued).
+- **The first-turn WARN pin's ORDER-DEPENDENCE CURED (the CPO's ADD620 finding: RED once in six under the crate's full parallel run)** — the per-thread capture rebuilds the callsite interest cache under its installed default (`tracing_core::callsite::rebuild_interest_cache()`); tracing-core joins trustee-core's dev-dependencies.
+
+### Changed
+
+- trustee-core 0.8.17 → 0.8.18, trustee-api 0.20.26 → 0.20.27, root 0.23.33 → 0.23.34. tui/web/upgrade unchanged.
+
 ## [0.23.33] - 2026-12-30
 
 ### Added
@@ -28,7 +39,115 @@ All notable changes to this project will be documented in this file.
 
 ### Note
 
-- This file was unkept from 0.23.13 through 0.23.30 (the entry below is the last before these two) — the catch-up is owed as its own docs pass and is named here rather than reconstructed from memory.
+- This file was unkept from 0.23.13 through 0.23.30 — ★ the catch-up LANDED 2026-12-30 (below, from the tags' own commit subjects — the git record, never memory; the #71 word).
+
+## [0.23.13] - 2026-11-07
+
+### Changed
+
+- The materialization pull declares `?secrets=1` — paired with thq v0.13.14 (the profiles-pull secrets redaction).
+
+## [0.23.14] - 2026-11-09
+
+### Fixed
+
+- The enrollment-loop consecutive-register backoff (nghr 5b21c84b F1) — a client whose `/thq/enroll` callback never lands (a misconfigured advertise_url — the flapper class) re-registered every heartbeat forever; the loop now backs off.
+
+## [0.23.15] - 2026-11-11
+
+### Fixed
+
+- The materializer fails LOUD on dangling named-credential references (840e5588 guard a — the silent-401 class): a server referencing a named credential absent from `[mcp.credentials]` is a dangling reference, reported as such.
+
+## [0.23.16] - 2026-11-14
+
+### Fixed
+
+- `destroy` closes the WS broadcast channel + the web indicator / POST-check / snapshot-replay (a3e1f3b6 + 5005e2ac; the owner's two-bug report 2026-11-14).
+
+## [0.23.17] - 2026-11-22
+
+### Fixed
+
+- trustee-api isolates the test HOME — the 456-folder `users/` leak (owner report 2026-11-22).
+
+## [0.23.18] - 2026-11-30
+
+### Fixed
+
+- THE 50681510 EMITTER CLOSE — the process credential is registered with the abk log redactor at boot and at every fresh mint, and the last verbatim response-body print is redacted (the leak class).
+
+## [0.23.19] - 2026-11-30
+
+### Changed
+
+- THE LOG-HOME LAW pairing — abk lock 0.22.11 → 0.22.12 (the default log home moves out of `/tmp` into the user's own `~/.trustee/logs`, 0700 dir / 0600 files; the owner's word 2026-11-30).
+
+## [0.23.20] - 2026-12-01
+
+### Changed
+
+- THE KEYED-401 CLIENT pairing — abk lock 0.22.12 → 0.22.13 (nghr c4db37e9 client leg; CPO ruling 2026-12-01: the MCP client's retry keys on 401 + keyed `invalid_token`).
+
+## [0.23.21] - 2026-12-01
+
+### Changed
+
+- THE BRIDGE-WRAPPED-401 pairing — abk lock 0.22.13 → 0.22.14 (the tool-call leg of the ruled trigger contract: aether wraps upstream 401s as tool results; the client applies the keyed cure there too).
+
+## [0.23.22] - 2026-12-01
+
+### Changed
+
+- FORM C — the dispatch token path refactored onto per-account `pep::AccountTokenProvider` (CPO ruling 7cbbe19d / ADD447; trustee-api 0.20.18).
+
+## [0.23.23] - 2026-12-16
+
+### Added
+
+- THE TRACING FILE-SINK — web-mode tracing gains a daily file layer beside stdout (the TTY-only gap; paydar 6f46024c — the MCP-loader rebuild lines lived only on the engine's stdout).
+
+## [0.23.24] - 2026-12-19
+
+### Changed
+
+- THE GUARD-FIX TRAIN CONSUMER BUMP — abk 0.22.15 (the no-op guard per-turn budget + the nudge + the 429 birth-loss fix) rides the engine.
+
+## [0.23.25] - 2026-12-23
+
+### Added
+
+- RULING K / ADD569-570: THE ASYNC ARM CONTRACT, the engine's leg — `mode: "async"` opts a command into the 202 path; the engine owns the prep (mint → semaphore → loader → spawn) and its deadline (trustee-api 0.20.19 + trustee-core 0.8.13; paired with thq 0.15.12).
+
+## [0.23.26] - 2026-12-23
+
+### Fixed
+
+- A DEGRADED VALIDATION IS CACHED FOR 30 S, NEVER 300 — an enrichment failure's role-less claims must not outlive the IdP's recovery (trustee-api 0.20.20).
+
+## [0.23.27] - 2026-12-24
+
+### Added
+
+- RULING V — THE DEAD INNER BEARER IS REPLACED ONCE (retryable:false only, loud) · THE LOADER-DOWN NOTICE (a session knows its own surface at birth) · the DRAINED churn once-per-transition (trustee-api 0.20.21 + trustee-core 0.8.14).
+
+## [0.23.28] - 2026-12-24
+
+### Fixed
+
+- THE ASYNC-ARM KEY PIN — the spawned prep keeps the dispatch-pinned user key (tokio task-locals do not cross `tokio::spawn`; every async-arm session was born with the GLOBAL browsermcp-only toolset) — trustee-api 0.20.22; nghr 0f3b29ca Blocker.
+
+## [0.23.29] - 2026-12-25
+
+### Fixed
+
+- RULING V MADE REACHABLE — the inner call's status is read from BOTH arms of the handler's `Result` (the `?` on the inner call short-circuited every remediation leg) — trustee-api 0.20.23.
+
+## [0.23.30] - 2026-12-27
+
+### Added
+
+- THE SESSION SLOT REACHES THE ENGINE — ONE live OAuth2 session per (credential, audience) per process; built against pep 0.5.32 (CPO RULING ADD597; the W350 refresher-rotation race).
 
 ## [0.23.12] - 2026-11-03
 
