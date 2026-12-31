@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.23.35] - 2026-12-31
+
+### Changed
+
+- **THE NEXT-TAG PINS — the CPO's ADD621 gate-2 blind spots on #81 (patch-class: no served surface moves; the listing envelope, the WARN text and the reason strings are byte-identical to 0.23.34)**:
+  - **M3 — THE HUNG PATH ON THE WIRE**: the control of the queued class driven to the listing — the permit acquired, the loader never completing inside the deadline → the plain ADD570 reason `prep timeout` (no suffix) on the session AND the live listing; the hung prep HOLDS its permit while it hangs and the late loader stands down, releasing it, nothing spawned (the lever: the user's loader single-flight lock, pre-held by the pin). RED by plant — the deadline reading the flag as `false` puts the queued suffix on a hung prep (`left "prep timeout — queued for a permit" / right "prep timeout"`); restored byte-identical; green.
+  - **THE CAPTURE PINS' ORDER-DEPENDENCE CURED AT THE ROOT (both crates)** — the CPO's ADD620/ADD621 finding (the first-turn WARN pin RED once in six, the meter pin once in ~9; then once in three under load at this tag's first gate), reproduced 1/500 AT THE FIRST CAPTURE with sibling threads settling failed first turns: in tracing-core 0.1.37 a callsite's registration is a once-only race — `DefaultCallsite::register` snapshots the dispatcher list, and a sibling's first hit under NO dispatcher lands `Interest::never` after the capture's last rebuild. THE CURE: the callsite is REGISTERED by a WARM-UP capture under a live dispatcher BEFORE the real capture (core's `run_captured` callers; the api crate's `warm_the_meter_callsite`), so no first hit can overlap the window — 0/3000 with the warm-up, the empty one always the first. The .34 rebuild-under-the-default stays (it routes the capture's callsites); it alone could not close the registration race.
+  - **The reason trio moved to trustee-core beside `FirstTurn`** (the queued suffix, the split, the reader — one vocabulary for the state it qualifies); the api crate's reader had been unused outside its own tests — the dead-code warning dies with the move.
+  - **The dead `PREP_TIMEOUT_REASON` const deleted** (superseded by the split at 0.23.34).
+  - **The 13 .34-added rustfmt lines formatted** — only the hunks the .34 commit added; the tree's pre-existing fmt debt in other seats' lines is untouched.
+- trustee-core 0.8.18 → 0.8.19, trustee-api 0.20.27 → 0.20.28, root 0.23.34 → 0.23.35. tui/web/upgrade unchanged.
+
 ## [0.23.34] - 2026-12-30
 
 ### Added

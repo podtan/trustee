@@ -116,6 +116,64 @@ impl FirstTurn {
     }
 }
 
+/// CPO RULING ADD619 (2) — A CAPACITY WAIT IS NOT A START FAILURE (nghr
+/// 175bbe1d): when the prep deadline fires while the prep is STILL WAITING
+/// on the workflow permit, the engine knows WHERE it waited and says so —
+/// the `FirstTurn::Failed` reason becomes `prep timeout` + this suffix. The
+/// reconciler reads the suffix as the QUEUED class (re-arm at the next
+/// lattice seat, no hold, no G1); the plain `prep timeout` stays the HUNG
+/// prep (start-failed + G1). The contract lives beside the state it
+/// qualifies (trustee 0.23.35: moved from the api crate — one vocabulary).
+pub const PREP_TIMEOUT_QUEUED_SUFFIX: &str = " — queued for a permit";
+/// The prep-timeout reason, verbatim, split on WHERE the prep waited when the
+/// deadline fired: past the permit (acquired) → the plain ADD570 form; still
+/// on it → the queued form.
+pub fn prep_timeout_reason(permit_acquired: bool) -> String {
+    if permit_acquired {
+        "prep timeout".to_string()
+    } else {
+        format!("prep timeout{PREP_TIMEOUT_QUEUED_SUFFIX}")
+    }
+}
+/// Does a `FirstTurn::Failed` reason name the QUEUED prep-timeout class?
+pub fn is_prep_timeout_queued(reason: &str) -> bool {
+    reason.ends_with(PREP_TIMEOUT_QUEUED_SUFFIX)
+}
+
+#[cfg(test)]
+mod add619_prep_reason_tests {
+    use super::*;
+
+    /// CPO RULING ADD619 (2) — the prep-timeout reason contract, BOTH ways:
+    /// the deadline still waiting on the permit → the QUEUED form (the
+    /// reconciler's capacity WAIT: re-arm, no hold, no G1); the permit
+    /// acquired → the plain HUNG form (start-failed + G1, the control).
+    #[test]
+    fn ruling_add619_the_prep_timeout_reason_splits_on_the_permit_and_the_reader_sees_it() {
+        let queued = prep_timeout_reason(false);
+        assert_eq!(queued, "prep timeout — queued for a permit");
+        assert!(
+            is_prep_timeout_queued(&queued),
+            "the queued form reads as queued"
+        );
+        let hung = prep_timeout_reason(true);
+        assert_eq!(
+            hung, "prep timeout",
+            "the hung prep keeps the verbatim ADD570 reason"
+        );
+        assert!(
+            !is_prep_timeout_queued(&hung),
+            "the control NEVER reads as queued"
+        );
+        // A session id can carry the words by accident; only the SUFFIX at the end is the class.
+        assert!(
+            !is_prep_timeout_queued("prep timeout — queued for a permit later still"),
+            "the suffix must end the reason"
+        );
+        assert!(!is_prep_timeout_queued("Cancelled by user"));
+    }
+}
+
 /// Information about a single MCP server.
 #[derive(Debug, Clone)]
 pub struct McpServerInfo {

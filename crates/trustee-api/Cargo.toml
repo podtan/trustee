@@ -1,6 +1,6 @@
 [package]
 name = "trustee-api"
-version = "0.20.27"
+version = "0.20.28"
 edition = "2021"
 description = "REST + WebSocket API server for Trustee agent"
 license = "MIT OR Apache-2.0"
@@ -10,7 +10,7 @@ categories = ["command-line-utilities", "web-programming"]
 
 [dependencies]
 # Core shared types and workflow logic
-trustee-core = { version = "0.8.18", path = "../trustee-core", features = ["registry-mcp-token"] }
+trustee-core = { version = "0.8.19", path = "../trustee-core", features = ["registry-mcp-token"] }
 # Embedded web frontend
 trustee-web = { version = "0.2.4", path = "../trustee-web" }
 # Web framework (rustls for static Pi/ARM builds)
@@ -74,3 +74,6 @@ dirs = "5"
 # BEFORE any test thread spawns, so the pid-keyed fixtures (TempUser &
 # friends) can never write the real ~/.trustee/users again.
 ctor = "0.2"
+# The meter pins' order-dependence cure (ADD620/ADD621): the callsite interest
+# cache is rebuilt under the installed default — `tracing` does not re-export it.
+tracing-core = "0.1"

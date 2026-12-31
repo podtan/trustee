@@ -1927,13 +1927,18 @@ mod first_turn_warn_tests {
             .with_max_level(tracing::Level::INFO)
             .finish();
         tracing::subscriber::with_default(sub, || {
-            // ORDER-DEPENDENCE CURED (the CPO's ADD620 finding: this pin read
-            // RED once in six under the crate's full parallel run — the capture
-            // EMPTY — while green in isolation): a sibling test that settles a
-            // first turn with NO dispatcher registered lets the callsite
-            // registry cache Interest::never for the family; a thread-local
-            // default alone does not invalidate that cache. Rebuild it HERE,
-            // under the installed default, so this capture's callsites route.
+            // ORDER-DEPENDENCE, the complete mechanism (the CPO's ADD620/ADD621
+            // findings: RED once in six, then once in three under load — the
+            // capture EMPTY — while green in isolation; reproduced 1/500 at the
+            // FIRST capture with sibling threads settling failed first turns):
+            // a callsite's registration is a once-only race in tracing-core
+            // 0.1.37 — `DefaultCallsite::register` takes the dispatcher list
+            // as a snapshot, and a sibling's first hit under NO dispatcher
+            // lands `Interest::never` AFTER this capture's last rebuild. The
+            // rebuild below routes the capture's callsites under THIS default;
+            // the WARM-UP the callers run first completes the registration
+            // BEFORE the capture begins, so no first hit can overlap it
+            // (0/3000 with the warm-up; the empty one is always the first).
             tracing_core::callsite::rebuild_interest_cache();
             run();
         });
@@ -1962,6 +1967,17 @@ mod first_turn_warn_tests {
         s.agent_name = "Ravand".into();
         s.first_turn = Some(FirstTurn::Running);
         let reason = "Streaming workflow failed: Streaming failed after 3 retries: API error 429: Rate limited (429)";
+        // THE WARM-UP (see `run_captured`): register the shared `first turn
+        // failed` callsite under a live dispatcher BEFORE the capture — a
+        // sibling test failing a first turn on another thread must never be
+        // the first hit inside the capture's window.
+        {
+            let (mut warm, _wrx) = Session::new();
+            warm.first_turn = Some(FirstTurn::Running);
+            let _ = run_captured(|| {
+                warm.handle_workflow_message(TuiMessage::WorkflowError("warm-up".into()));
+            });
+        }
         let out = run_captured(|| {
             s.handle_workflow_message(TuiMessage::WorkflowError(reason.to_string()));
         });

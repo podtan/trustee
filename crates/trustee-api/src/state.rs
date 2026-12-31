@@ -460,7 +460,7 @@ pub struct ServerState {
     /// Per-user McpToolLoader cache (16C), keyed by user hash (never the raw key).
     pub mcp_loaders: Arc<DashMap<String, McpLoaderEntry>>,
     /// Single-flight build locks per user hash (16C).
-    mcp_build_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) mcp_build_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// 16F: THQ per-agent dispatch table (agent_name → target), boot-populated.
     pub thq_dispatch: Arc<DashMap<String, ThqDispatchEntry>>,
     /// 16F + form C (CPO ruling 7cbbe19d/ADD447): per-agent-user dispatch
@@ -478,29 +478,12 @@ pub struct ServerState {
         Arc<DashMap<String, Arc<pep::AccountTokenProvider>>>,
 }
 
-/// ADD570 — the async arm's prep deadline defaults (data, overridable at boot).
 pub const PREP_TIMEOUT_DEFAULT_SECS: u64 = 900;
 /// The workflow semaphore's default capacity (8 concurrent workflows).
 pub const DEFAULT_WORKFLOW_PERMITS: usize = 8;
-/// CPO RULING ADD619 (2) — A CAPACITY WAIT IS NOT A START FAILURE (nghr
-/// 175bbe1d): when the prep deadline fires while the prep is STILL WAITING
-/// on the workflow permit, the engine knows WHERE it waited and says so —
-/// the reason becomes `prep timeout` + this suffix. The reconciler reads the
-/// suffix as the QUEUED class (re-arm at the next lattice seat, no hold, no
-/// G1); the plain `prep timeout` stays the HUNG prep (start-failed + G1).
-pub const PREP_TIMEOUT_QUEUED_SUFFIX: &str = " — queued for a permit";
-/// The queued form of the prep-timeout reason, verbatim.
-pub fn prep_timeout_reason(permit_acquired: bool) -> String {
-    if permit_acquired {
-        "prep timeout".to_string()
-    } else {
-        format!("prep timeout{PREP_TIMEOUT_QUEUED_SUFFIX}")
-    }
-}
-/// Does a `first_turn_reason` name the QUEUED prep-timeout class?
-pub fn is_prep_timeout_queued(reason: &str) -> bool {
-    reason.ends_with(PREP_TIMEOUT_QUEUED_SUFFIX)
-}
+// CPO RULING ADD619 (2): the prep-timeout reason contract (the queued suffix,
+// the split, the reader) lives in `trustee_core::types` beside `FirstTurn` —
+// the state it qualifies (trustee 0.23.35).
 /// ADD570 — the deadline's floor: never shorter than the ADD523 arm budget.
 pub const PREP_TIMEOUT_FLOOR_SECS: u64 = 180;
 
@@ -3174,6 +3157,29 @@ mod meter_tests {
             .insert(id.to_string(), entry);
     }
 
+    /// THE WARM-UP (the complete mechanism — the core crate's `run_captured`
+    /// carries the reading; CPO ADD620/ADD621): a callsite's registration is a
+    /// once-only race in tracing-core 0.1.37 — a sibling test that destroys a
+    /// session on another thread under NO dispatcher may take an empty
+    /// dispatcher snapshot on the shared `session meter` callsite's FIRST hit
+    /// and land `Interest::never` after a capture's last rebuild (reproduced:
+    /// the empty capture is always the FIRST). Register the callsite here,
+    /// under a live dispatcher, BEFORE the capture: 0/3000 with the warm-up.
+    /// Every capturing test in this module calls this first.
+    fn warm_the_meter_callsite() {
+        let state = test_state();
+        let buf = BufCapture::default();
+        let sub = tracing_subscriber::fmt::Subscriber::builder()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_target(false)
+            .with_level(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(sub);
+        tracing_core::callsite::rebuild_interest_cache();
+        state.log_session_meter("warm-up", trustee_core::meter::REASON_DESTROY, 0, 0, 0, 0);
+    }
+
     /// ★ THE WIRING PIN: a destroy prints ONE `trustee_core::meter` INFO line naming the removed
     /// id with `reason=destroy`, the live covariates AFTER the removal, and the session's own ctx —
     /// read under a per-thread capturing dispatcher (current_thread runtime, so the future polls
@@ -3181,6 +3187,7 @@ mod meter_tests {
     #[tokio::test]
     async fn destroy_prints_one_honest_meter_line_with_the_covariates_and_the_ctx() {
         let state = test_state();
+        warm_the_meter_callsite();
         register_idle_session(&state, "meter-user", "session_meter_a", 7);
         register_idle_session(&state, "meter-user", "session_meter_b", 99);
         register_idle_session(&state, "meter-other", "session_meter_c", 3);
@@ -3198,6 +3205,12 @@ mod meter_tests {
             .finish();
         {
             let _guard = tracing::subscriber::set_default(sub);
+            // ORDER-DEPENDENCE (the complete mechanism — see `warm_the_meter_callsite`):
+            // the rebuild routes THIS capture's callsites under the installed
+            // default; the warm-up the test ran first has already completed the
+            // callsite's registration, so no sibling first hit can land inside
+            // this window.
+            tracing_core::callsite::rebuild_interest_cache();
             state
                 .destroy_session("meter-user", "session_meter_b")
                 .await
@@ -3248,6 +3261,7 @@ mod meter_tests {
     /// without this pin naming it).
     #[tokio::test]
     async fn the_meter_helper_prints_the_evict_cap_reason() {
+        warm_the_meter_callsite();
         let state = test_state();
         let buf = BufCapture::default();
         let sub = tracing_subscriber::fmt::Subscriber::builder()
@@ -3258,6 +3272,12 @@ mod meter_tests {
             .finish();
         {
             let _guard = tracing::subscriber::set_default(sub);
+            // ORDER-DEPENDENCE (the complete mechanism — see `warm_the_meter_callsite`):
+            // the rebuild routes THIS capture's callsites under the installed
+            // default; the warm-up the test ran first has already completed the
+            // callsite's registration, so no sibling first hit can land inside
+            // this window.
+            tracing_core::callsite::rebuild_interest_cache();
             state.log_session_meter("victim", trustee_core::meter::REASON_EVICT_CAP, 12, 1, 0, 1);
         }
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).expect("utf8 log");
@@ -3275,6 +3295,7 @@ mod meter_tests {
     /// "tripped" against an unnamed bar is reconstructed, not read).
     #[tokio::test]
     async fn the_meter_line_names_the_bound_in_force_from_the_state() {
+        warm_the_meter_callsite();
         let bound = 1_048_576_u64;
         let state = test_state().with_memory_shed_bound_kb(Some(bound));
         register_idle_session(&state, "bound-user", "session_bound", 5);
@@ -3287,6 +3308,12 @@ mod meter_tests {
             .finish();
         {
             let _guard = tracing::subscriber::set_default(sub);
+            // ORDER-DEPENDENCE (the complete mechanism — see `warm_the_meter_callsite`):
+            // the rebuild routes THIS capture's callsites under the installed
+            // default; the warm-up the test ran first has already completed the
+            // callsite's registration, so no sibling first hit can land inside
+            // this window.
+            tracing_core::callsite::rebuild_interest_cache();
             state
                 .destroy_session("bound-user", "session_bound")
                 .await
@@ -3330,27 +3357,5 @@ mod meter_tests {
                 && out2.contains(" bound_kb=na sessions_live=0 users_live=1 ctx_tokens=1 handoffs=0"),
             "the default state's line names na — got: {out2}"
         );
-    }
-}
-
-#[cfg(test)]
-mod add619_prep_reason_tests {
-    use super::*;
-
-    /// CPO RULING ADD619 (2) — the prep-timeout reason contract, BOTH ways:
-    /// the deadline still waiting on the permit → the QUEUED form (the
-    /// reconciler's capacity WAIT: re-arm, no hold, no G1); the permit
-    /// acquired → the plain HUNG form (start-failed + G1, the control).
-    #[test]
-    fn ruling_add619_the_prep_timeout_reason_splits_on_the_permit_and_the_reader_sees_it() {
-        let queued = prep_timeout_reason(false);
-        assert_eq!(queued, "prep timeout — queued for a permit");
-        assert!(is_prep_timeout_queued(&queued), "the queued form reads as queued");
-        let hung = prep_timeout_reason(true);
-        assert_eq!(hung, "prep timeout", "the hung prep keeps the verbatim ADD570 reason");
-        assert!(!is_prep_timeout_queued(&hung), "the control NEVER reads as queued");
-        // A session id can carry the words by accident; only the SUFFIX at the end is the class.
-        assert!(!is_prep_timeout_queued("prep timeout — queued for a permit later still"), "the suffix must end the reason");
-        assert!(!is_prep_timeout_queued("Cancelled by user"));
     }
 }
